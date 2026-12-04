@@ -1,0 +1,242 @@
+import asyncio
+import json
+import os
+import re
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from gerasibot.config import DASHBOARD_URL, Config, UserError
+from gerasibot.desktop import (
+    RESULT_LIMIT,
+    build_prompt,
+    inspect_desktop_account,
+    queue_message,
+    read_result,
+    validate_result,
+)
+
+THREAD_ID = "11111111-2222-4333-8444-555555555555"
+RESULT = {
+    "request_id": "test-request",
+    "status": "authorized",
+    "name": "Тестовый ученик",
+    "grade": "4 класс",
+    "email": "",
+    "message": "",
+    "source": "computer_use",
+}
+
+
+def config():
+    return Config.from_env({"CODEX_BACKEND": "desktop", "CODEX_DESKTOP_THREAD_ID": THREAD_ID})
+
+
+def job_from_prompt(prompt):
+    request_id = re.search(r"Идентификатор: ([0-9a-f]{32})", prompt).group(1)
+    path = re.search(r"JSON без Markdown в (.+/result.json):", prompt).group(1)
+    return request_id, Path(path)
+
+
+class DesktopResultTests(unittest.TestCase):
+    def test_account_result_is_correlated_to_request(self):
+        account = validate_result(RESULT, "test-request")
+        self.assertEqual(
+            account,
+            {
+                "status": "authorized",
+                "name": "Тестовый ученик",
+                "grade": "4 класс",
+                "email": "",
+            },
+        )
+        with self.assertRaises(UserError):
+            validate_result(RESULT, "another-request")
+
+    def test_wrong_source_and_empty_authorized_account_are_rejected(self):
+        for value in (
+            {**RESULT, "source": "cli"},
+            {**RESULT, "name": "", "email": ""},
+            {**RESULT, "status": []},
+            {**RESULT, "email": None},
+        ):
+            with self.subTest(value=value), self.assertRaises(UserError):
+                validate_result(value, "test-request")
+
+    def test_human_action_is_reported_instead_of_fake_account(self):
+        with self.assertRaises(UserError) as error:
+            validate_result(
+                {
+                    **RESULT,
+                    "status": "needs_user_action",
+                    "message": "Фоксфорд просит войти заново.",
+                },
+                "test-request",
+            )
+        self.assertEqual(error.exception.code, "DESKTOP_NEEDS_USER")
+        self.assertIn("войти заново", str(error.exception))
+
+    def test_prompt_uses_fixed_task_and_native_tools(self):
+        prompt = build_prompt("test-request", Path("/tmp/job/result.json"))
+        self.assertIn(DASHBOARD_URL, prompt)
+        self.assertIn("встроенное управление", prompt)
+        self.assertIn("Не используй Playwright, CDP", prompt)
+        self.assertIn("CANCELLED или EXPIRED", prompt)
+
+    def test_partial_json_is_retried_and_large_or_linked_files_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "result.json"
+            self.assertIsNone(read_result(path))
+            path.write_text('{"request_id":')
+            self.assertIsNone(read_result(path))
+            path.write_text("x" * (RESULT_LIMIT + 1))
+            with self.assertRaises(UserError):
+                read_result(path)
+            path.unlink()
+            target = Path(temp) / "other.json"
+            target.write_text(json.dumps(RESULT))
+            path.symlink_to(target)
+            with self.assertRaises(UserError):
+                read_result(path)
+
+    def test_thread_id_and_backend_are_validated(self):
+        with self.assertRaises(UserError):
+            Config.from_env({"CODEX_BACKEND": "unsupported"})
+        with self.assertRaises(UserError):
+            Config.from_env({}).require_desktop_thread()
+        config().require_desktop_thread()
+
+
+class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_desktop_result_is_delivered_and_private_job_is_removed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            paths = []
+
+            async def queue(_config, prompt):
+                request_id, path = job_from_prompt(prompt)
+                paths.append(path)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                path.write_text(json.dumps({**RESULT, "request_id": request_id}))
+
+            result = await inspect_desktop_account(config(), queue=queue, jobs_dir=Path(temp))
+            self.assertEqual(result["name"], RESULT["name"])
+            self.assertFalse(paths[0].parent.exists())
+
+    async def test_a_result_from_another_job_is_never_delivered(self):
+        with tempfile.TemporaryDirectory() as temp:
+
+            async def queue(_config, prompt):
+                _, path = job_from_prompt(prompt)
+                path.write_text(json.dumps(RESULT))
+
+            with self.assertRaises(UserError) as error:
+                await inspect_desktop_account(config(), queue=queue, jobs_dir=Path(temp))
+            self.assertEqual(error.exception.code, "DESKTOP_RESULT")
+
+    async def test_queue_failure_cleans_job_without_waiting(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaises(UserError):
+                await inspect_desktop_account(
+                    config(),
+                    queue=AsyncMock(side_effect=UserError("DESKTOP_QUEUE", "test")),
+                    jobs_dir=Path(temp),
+                )
+            entries = await asyncio.to_thread(lambda: list(Path(temp).iterdir()))
+            self.assertEqual(entries, [])
+
+    async def test_timeout_marks_job_expired_for_the_desktop_agent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            times = iter([0, 301])
+            with self.assertRaises(UserError) as error:
+                await inspect_desktop_account(
+                    config(),
+                    queue=AsyncMock(),
+                    jobs_dir=Path(temp),
+                    now=lambda: next(times),
+                )
+            self.assertEqual(error.exception.code, "DESKTOP_TIMEOUT")
+            expired = await asyncio.to_thread(lambda: list(Path(temp).glob("*/EXPIRED")))
+            self.assertEqual(len(expired), 1)
+
+    async def test_cancelled_job_is_marked_for_the_desktop_agent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaises(asyncio.CancelledError):
+                await inspect_desktop_account(
+                    config(),
+                    queue=AsyncMock(side_effect=asyncio.CancelledError),
+                    jobs_dir=Path(temp),
+                )
+            cancelled = await asyncio.to_thread(lambda: list(Path(temp).glob("*/CANCELLED")))
+            self.assertEqual(len(cancelled), 1)
+
+    async def test_queue_uses_selected_thread_without_resume_or_token(self):
+        process = AsyncMock()
+        process.returncode = 0
+        with (
+            patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "do-not-forward"}),
+            patch(
+                "gerasibot.desktop.asyncio.create_subprocess_exec",
+                return_value=process,
+            ) as spawn,
+        ):
+            await queue_message(config(), "fixed task")
+        self.assertEqual(
+            spawn.call_args.args[1:], ("queue", "--thread", THREAD_ID, "--message", "fixed task")
+        )
+        self.assertNotIn("TELEGRAM_BOT_TOKEN", spawn.call_args.kwargs["env"])
+        self.assertNotIn("--resume", spawn.call_args.args)
+
+    async def test_bot_selects_desktop_backend_without_cli_browser(self):
+        from gerasibot.bot import run_bot
+
+        telegram = AsyncMock()
+        sent = asyncio.Event()
+        updates_sent = False
+        replies = []
+
+        async def call(method, params=None):
+            nonlocal updates_sent
+            if method == "getMe":
+                return {"username": "test_bot"}
+            if method == "getWebhookInfo":
+                return {"url": ""}
+            if method == "getUpdates":
+                if updates_sent:
+                    await sent.wait()
+                    raise asyncio.CancelledError
+                updates_sent = True
+                return [
+                    {
+                        "update_id": 1,
+                        "callback_query": {
+                            "id": "click",
+                            "data": "foxford_account",
+                            "message": {"chat": {"id": 123}},
+                        },
+                    }
+                ]
+            if method == "sendMessage":
+                replies.append(params)
+                sent.set()
+            return True
+
+        telegram.call.side_effect = call
+        with (
+            patch("gerasibot.bot.Telegram", return_value=telegram),
+            patch("gerasibot.bot.assert_codex_login", new_callable=AsyncMock) as cli_login,
+            patch("gerasibot.bot.inspect_account", new_callable=AsyncMock) as cli_inspect,
+            patch(
+                "gerasibot.bot.inspect_desktop_account",
+                new_callable=AsyncMock,
+                return_value={key: RESULT[key] for key in ("status", "name", "grade", "email")},
+            ) as desktop_inspect,
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await run_bot(replace(config(), token="123:test"))
+            cli_login.assert_not_awaited()
+            cli_inspect.assert_not_awaited()
+            desktop_inspect.assert_awaited_once()
+            self.assertEqual(replies[0]["chat_id"], 123)
+            self.assertIn(RESULT["name"], replies[0]["text"])
