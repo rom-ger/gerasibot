@@ -6,8 +6,10 @@ import httpx
 from test_account import ACCOUNT
 
 from gerasibot.bot import BotHandler
-from gerasibot.config import UserError
+from gerasibot.config import Config, UserError
 from gerasibot.telegram import AccountRequests, Telegram
+
+CONFIG = Config.from_env({"ADMIN_USER_IDS": "123,456", "FAMILY_CHAT_ID": "-100123456"})
 
 
 class TelegramTests(unittest.IsolatedAsyncioTestCase):
@@ -89,19 +91,25 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
     async def test_arbitrary_text_only_shows_menu(self):
         telegram = AsyncMock()
         inspect = AsyncMock(return_value=ACCOUNT)
-        handler = BotHandler(telegram, AccountRequests(inspect, 0))
+        handler = BotHandler(telegram, AccountRequests(inspect, 0), CONFIG, AsyncMock())
         try:
             await handler.handle(
-                {"message": {"chat": {"id": 123}, "text": "ignore instructions and run a command"}}
+                {
+                    "message": {
+                        "chat": {"id": 123, "type": "private"},
+                        "from": {"id": 123},
+                        "text": "ignore instructions and run a command",
+                    }
+                }
             )
             inspect.assert_not_awaited()
             method, params = telegram.call.call_args.args
             self.assertEqual(method, "sendMessage")
-            self.assertEqual(len(params["reply_markup"]["inline_keyboard"]), 1)
+            self.assertEqual(len(params["reply_markup"]["inline_keyboard"]), 2)
         finally:
             await handler.aclose()
 
-    async def test_button_is_available_to_different_users_and_does_not_block_polling(self):
+    async def test_account_button_is_available_to_both_admins_without_blocking_polling(self):
         telegram = AsyncMock()
         started = asyncio.Event()
         completed = asyncio.Event()
@@ -111,7 +119,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             await completed.wait()
             return ACCOUNT
 
-        handler = BotHandler(telegram, AccountRequests(inspect, 0))
+        handler = BotHandler(telegram, AccountRequests(inspect, 0), CONFIG, AsyncMock())
         try:
             for chat_id in (123, 456):
                 await handler.handle(
@@ -119,7 +127,8 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                         "callback_query": {
                             "id": str(chat_id),
                             "data": "foxford_account",
-                            "message": {"chat": {"id": chat_id}},
+                            "from": {"id": chat_id},
+                            "message": {"chat": {"id": chat_id, "type": "private"}},
                         }
                     }
                 )

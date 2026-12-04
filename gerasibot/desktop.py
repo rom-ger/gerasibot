@@ -1,7 +1,8 @@
-"""Telegram jobs delivered to an already loaded desktop Codex chat via codex queue."""
+"""Wake the desktop Codex chat and deliver Telegram jobs via codex queue."""
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import stat
@@ -15,6 +16,7 @@ from .config import DASHBOARD_URL, ROOT, Config, UserError
 
 RESULT_LIMIT = 16 * 1024
 RESULT_KEYS = {"request_id", "status", "name", "grade", "email", "message", "source"}
+logger = logging.getLogger(__name__)
 
 
 def build_prompt(request_id: str, result_path: Path) -> str:
@@ -42,37 +44,44 @@ name, grade и email копируй дословно из верхнего ме�
 После записи кратко ответь, какие встроенные инструменты использованы."""
 
 
-async def queue_message(config: Config, prompt: str) -> None:
+async def _run_command(arguments: tuple[str, ...], code: str, message: str) -> None:
     try:
         process = await asyncio.create_subprocess_exec(
-            config.codex_bin,
-            "queue",
-            "--thread",
-            config.desktop_thread_id,
-            "--message",
-            prompt,
+            *arguments,
             env=codex_environment(),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
     except OSError:
-        raise UserError(
-            "DESKTOP_QUEUE", "Не удалось запустить codex queue. Проверьте CODEX_BIN."
-        ) from None
+        raise UserError(code, message) from None
     try:
         await asyncio.wait_for(process.communicate(), timeout=20)
         if process.returncode != 0:
-            raise UserError(
-                "DESKTOP_QUEUE",
-                "Не удалось передать задание настольному Codex. Проверьте идентификатор чата и доступность Codex CLI.",
-            )
+            raise UserError(code, message)
     except TimeoutError:
-        raise UserError("DESKTOP_QUEUE", "Настольный Codex не принял задание вовремя.") from None
+        raise UserError(code, message) from None
     finally:
         if process.returncode is None:
             with suppress(ProcessLookupError):
                 process.kill()
             await process.wait()
+
+
+async def queue_message(config: Config, prompt: str) -> None:
+    config.require_desktop_thread()
+    # queue alone does not load an idle/unloaded desktop chat. macOS opens the
+    # app's public thread URL first; -g requests opening without foregrounding it.
+    await _run_command(
+        ("/usr/bin/open", "-g", f"codex://threads/{config.desktop_thread_id}"),
+        "DESKTOP_OPEN",
+        "Не удалось открыть рабочий чат настольного Codex. Проверьте установку приложения.",
+    )
+    await _run_command(
+        (config.codex_bin, "queue", "--thread", config.desktop_thread_id, "--message", prompt),
+        "DESKTOP_QUEUE",
+        "Не удалось передать задание настольному Codex. Проверьте CODEX_BIN и идентификатор чата.",
+    )
+    logger.info("Задание передано рабочему чату Codex; ожидаю результат.")
 
 
 def validate_result(value: object, request_id: str) -> dict:
@@ -132,8 +141,10 @@ def read_result(path: Path) -> object | None:
         return None
 
 
-async def inspect_desktop_account(
+async def run_desktop_job(
     config: Config,
+    prompt_builder,
+    validator,
     *,
     queue=queue_message,
     jobs_dir: Path | None = None,
@@ -149,12 +160,14 @@ async def inspect_desktop_account(
     result_path = directory / "result.json"
     keep_directory = False
     try:
-        await queue(config, build_prompt(request_id, result_path))
+        await queue(config, prompt_builder(request_id, result_path))
         deadline = now() + config.desktop_timeout
         while now() < deadline:
             value = await asyncio.to_thread(read_result, result_path)
             if value is not None:
-                return validate_result(value, request_id)
+                result = validator(value, request_id)
+                logger.info("Получен и проверен результат из Codex.")
+                return result
             await asyncio.sleep(poll_interval)
         keep_directory = True
         (directory / "EXPIRED").touch(mode=0o600)
@@ -169,3 +182,7 @@ async def inspect_desktop_account(
     finally:
         if not keep_directory:
             shutil.rmtree(directory, ignore_errors=True)
+
+
+async def inspect_desktop_account(config: Config, **options) -> dict:
+    return await run_desktop_job(config, build_prompt, validate_result, **options)

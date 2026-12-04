@@ -185,8 +185,24 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             spawn.call_args.args[1:], ("queue", "--thread", THREAD_ID, "--message", "fixed task")
         )
-        self.assertNotIn("TELEGRAM_BOT_TOKEN", spawn.call_args.kwargs["env"])
+        self.assertEqual(
+            spawn.call_args_list[0].args, ("/usr/bin/open", "-g", f"codex://threads/{THREAD_ID}")
+        )
+        self.assertEqual(spawn.await_count, 2)
+        for call in spawn.call_args_list:
+            self.assertNotIn("TELEGRAM_BOT_TOKEN", call.kwargs["env"])
         self.assertNotIn("--resume", spawn.call_args.args)
+
+    async def test_unavailable_desktop_app_fails_before_queueing(self):
+        process = AsyncMock()
+        process.returncode = 1
+        with patch(
+            "gerasibot.desktop.asyncio.create_subprocess_exec", return_value=process
+        ) as spawn:
+            with self.assertRaises(UserError) as error:
+                await queue_message(config(), "fixed task")
+        self.assertEqual(error.exception.code, "DESKTOP_OPEN")
+        spawn.assert_awaited_once()
 
     async def test_bot_selects_desktop_backend_without_cli_browser(self):
         from gerasibot.bot import run_bot
@@ -202,6 +218,8 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
                 return {"username": "test_bot"}
             if method == "getWebhookInfo":
                 return {"url": ""}
+            if method == "getChat":
+                return {"id": -100123456, "type": "supergroup"}
             if method == "getUpdates":
                 if updates_sent:
                     await sent.wait()
@@ -213,7 +231,8 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
                         "callback_query": {
                             "id": "click",
                             "data": "foxford_account",
-                            "message": {"chat": {"id": 123}},
+                            "from": {"id": 123},
+                            "message": {"chat": {"id": 123, "type": "private"}},
                         },
                     }
                 ]
@@ -225,6 +244,7 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
         telegram.call.side_effect = call
         with (
             patch("gerasibot.bot.Telegram", return_value=telegram),
+            patch("gerasibot.bot.run_daily_scheduler", new_callable=AsyncMock),
             patch("gerasibot.bot.assert_codex_login", new_callable=AsyncMock) as cli_login,
             patch("gerasibot.bot.inspect_account", new_callable=AsyncMock) as cli_inspect,
             patch(
@@ -234,7 +254,14 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
             ) as desktop_inspect,
         ):
             with self.assertRaises(asyncio.CancelledError):
-                await run_bot(replace(config(), token="123:test"))
+                await run_bot(
+                    replace(
+                        config(),
+                        token="123:test",
+                        admin_ids=frozenset({123}),
+                        family_chat_id=-100123456,
+                    )
+                )
             cli_login.assert_not_awaited()
             cli_inspect.assert_not_awaited()
             desktop_inspect.assert_awaited_once()

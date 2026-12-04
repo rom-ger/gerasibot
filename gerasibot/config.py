@@ -5,12 +5,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
 DASHBOARD_URL = "https://foxford.ru/elementary/dashboard"
 BUTTON_TEXT = "Посмотреть аккаунт Фоксфорд"
+SCHEDULE_BUTTON_TEXT = "Отправить расписание на сегодня в семейный чат"
 
 
 class UserError(Exception):
@@ -50,6 +52,11 @@ class Config:
     backend: str = "desktop"
     desktop_thread_id: str = ""
     desktop_timeout: int = 300
+    admin_ids: frozenset[int] = frozenset()
+    family_chat_id: int = 0
+    timezone: str = "Europe/Moscow"
+    child_name: str = "Ирэна"
+    schedule_error_user_id: int = 189815350
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Config":
@@ -57,6 +64,28 @@ class Config:
         backend = env.get("CODEX_BACKEND") or "desktop"
         if backend not in {"desktop", "cli"}:
             raise UserError("CONFIG", "CODEX_BACKEND должен быть desktop или cli.")
+        try:
+            admin_ids = frozenset(
+                int(value.strip())
+                for value in (env.get("ADMIN_USER_IDS") or "").split(",")
+                if value.strip()
+            )
+            family_chat_id = int(env.get("FAMILY_CHAT_ID") or 0)
+            schedule_error_user_id = int(env.get("SCHEDULE_ERROR_USER_ID") or 189815350)
+            if any(value <= 0 for value in admin_ids):
+                raise ValueError
+            if schedule_error_user_id <= 0:
+                raise ValueError
+        except ValueError:
+            raise UserError(
+                "CONFIG",
+                "ADMIN_USER_IDS и SCHEDULE_ERROR_USER_ID: положительные ID; FAMILY_CHAT_ID: целое число.",
+            ) from None
+        timezone = env.get("SCHEDULE_TIMEZONE") or "Europe/Moscow"
+        try:
+            ZoneInfo(timezone)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise UserError("CONFIG", "Неизвестный часовой пояс SCHEDULE_TIMEZONE.") from None
         raw_headless = env.get("YANDEX_HEADLESS") or "true"
         if raw_headless not in {"true", "false"}:
             raise UserError("CONFIG", "YANDEX_HEADLESS должен быть true или false.")
@@ -105,7 +134,23 @@ class Config:
             backend=backend,
             desktop_thread_id=env.get("CODEX_DESKTOP_THREAD_ID") or "",
             desktop_timeout=_seconds(env, "CODEX_DESKTOP_TIMEOUT_SECONDS", 300),
+            admin_ids=admin_ids,
+            family_chat_id=family_chat_id,
+            timezone=timezone,
+            child_name=env.get("CHILD_NAME") or "Ирэна",
+            schedule_error_user_id=schedule_error_user_id,
         )
+
+    def require_family_settings(self) -> None:
+        if not self.admin_ids:
+            raise UserError(
+                "ADMINS",
+                "Укажите ADMIN_USER_IDS в .env. Без списка администраторов бот недоступен.",
+            )
+        if self.family_chat_id >= 0:
+            raise UserError(
+                "FAMILY_CHAT", "Укажите отрицательный Bot API ID семейной группы в FAMILY_CHAT_ID."
+            )
 
     def require_desktop_thread(self) -> None:
         try:
