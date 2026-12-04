@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
 from test_schedule import CONFIG, SCHEDULE
@@ -118,6 +118,7 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.inspect,
             asyncio.Lock(),
             clock=clock or (lambda: MORNING),
+            store=Mock(load=Mock(return_value=None)),
         )
         return self.publisher
 
@@ -226,8 +227,15 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.telegram.call.assert_not_awaited()
 
     async def test_date_rollover_never_publishes_previous_days_lessons(self):
-        moments = iter([MORNING, MORNING, MORNING.replace(day=5)])
-        publisher = self.make_publisher(clock=lambda: next(moments))
+        moment = [MORNING]
+
+        async def inspect(_day):
+            moment[0] = MORNING.replace(day=5)
+            return SCHEDULE
+
+        publisher = self.make_publisher(
+            clock=lambda: moment[0], inspect=AsyncMock(side_effect=inspect)
+        )
         with self.assertRaises(UserError) as error:
             await publisher.request()
         self.assertEqual(error.exception.code, "SCHEDULE_STALE")
@@ -371,7 +379,7 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(receipt)["status"], "sent")
 
     async def test_python_loop_schedules_again_at_nine_on_the_next_day(self):
-        moment = MORNING
+        moment = MORNING.replace(day=3)
         waits = []
         publisher = AsyncMock()
 
@@ -379,7 +387,7 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
             nonlocal moment
             waits.append(seconds)
             if len(waits) == 1:
-                moment = MORNING.replace(day=5) - timedelta(seconds=1)
+                moment = MORNING - timedelta(seconds=1)
             elif len(waits) == 2:
                 moment += timedelta(seconds=seconds)
             else:
@@ -395,7 +403,7 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
             receipts = await asyncio.to_thread(
                 lambda: sorted(path.name for path in Path(temp).iterdir())
             )
-            self.assertEqual(receipts, ["2026-12-04.json", "2026-12-05.json"])
+            self.assertEqual(receipts, ["2026-12-03.json", "2026-12-04.json"])
 
     async def test_startup_rejects_non_group_destination_before_handling_updates(self):
         from unittest.mock import patch

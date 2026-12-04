@@ -10,6 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .config import ROOT, Config, UserError
+from .day_schedule import DayScheduleStore, classwork_due, require_weekday
 from .schedule import format_schedule
 from .telegram import AccountRequests, Telegram
 
@@ -24,16 +25,26 @@ def local_now(config: Config) -> datetime:
 
 
 def claim_daily(
-    config: Config, *, state_dir: Path = DAILY_STATE, now: datetime | None = None
+    config: Config,
+    *,
+    state_dir: Path = DAILY_STATE,
+    now: datetime | None = None,
+    stage: str = "schedule",
+    due_at: datetime | None = None,
 ) -> Path | None:
     moment = (now or local_now(config)).astimezone(ZoneInfo(config.timezone))
-    if moment.time() < DAILY_TIME:
+    if moment.weekday() >= 5:
+        return None
+    if due_at is not None and (due_at.date() != moment.date() or moment < due_at):
+        return None
+    if due_at is None and moment.time() < DAILY_TIME:
         return None
     day = moment.date().isoformat()
-    if any((state_dir / f"{day}.{state}").exists() for state in ("working", "sent", "failed")):
+    prefix = day if stage == "schedule" else f"{day}-{stage}"
+    if any((state_dir / f"{prefix}.{state}").exists() for state in ("working", "sent", "failed")):
         return None
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    receipt = state_dir / f"{day}.json"
+    receipt = state_dir / f"{prefix}.json"
     try:
         fd = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
@@ -45,7 +56,7 @@ def claim_daily(
 
 def finish_daily(receipt: Path, status: str) -> None:
     # Keep the same path for the entire attempt: O_EXCL must never see a gap.
-    receipt.write_text(json.dumps({"date": receipt.stem, "status": status}), encoding="utf-8")
+    receipt.write_text(json.dumps({"date": receipt.stem[:10], "status": status}), encoding="utf-8")
 
 
 def scheduler_delay(config: Config, moment: datetime, interval: float = 30) -> float:
@@ -60,12 +71,19 @@ def scheduler_delay(config: Config, moment: datetime, interval: float = 30) -> f
 
 def format_schedule_error(error: Exception) -> str:
     detail = str(error) if isinstance(error, UserError) else "Внутренняя ошибка. Попробуйте позже."
-    return f"Не удалось получить или отправить расписание.\n{detail}"
+    return f"Не удалось выполнить проверку Фоксфорда.\n{detail}"
 
 
 class SchedulePublisher:
     def __init__(
-        self, telegram: Telegram, config: Config, inspect, browser_lock: asyncio.Lock, *, clock=None
+        self,
+        telegram: Telegram,
+        config: Config,
+        inspect,
+        browser_lock: asyncio.Lock,
+        *,
+        clock=None,
+        store=None,
     ):
         self.telegram = telegram
         self.config = config
@@ -73,23 +91,35 @@ class SchedulePublisher:
         self.browser_lock = browser_lock
         self.clock = clock or (lambda: local_now(config))
         self.jobs = AccountRequests(self._publish, config.cooldown)
+        self.store = store if store is not None else DayScheduleStore(config)
+        self._schedule_lock = asyncio.Lock()
 
     def today(self):
         return self.clock().astimezone(ZoneInfo(self.config.timezone)).date()
 
     async def request(self):
+        require_weekday(self.clock().astimezone(ZoneInfo(self.config.timezone)))
         return await self.jobs.request()
 
-    async def _publish(self) -> dict:
-        day = self.today()
-        try:
+    async def get_schedule(self, *, refresh: bool = False) -> dict:
+        async with self._schedule_lock:
+            require_weekday(self.clock().astimezone(ZoneInfo(self.config.timezone)))
+            day = self.today()
+            cached = None if refresh else await asyncio.to_thread(self.store.load, day)
+            if cached is not None:
+                return cached
             async with self.browser_lock:
-                day = self.today()
                 result = await self.inspect(day)
             if self.today() != day:
                 raise UserError(
                     "SCHEDULE_STALE", "За время проверки сменилась дата. Повторите запрос."
                 )
+            await asyncio.to_thread(self.store.save, result)
+            return result
+
+    async def _publish(self) -> dict:
+        try:
+            result = await self.get_schedule(refresh=True)
             text = format_schedule(result, self.config)
             sent = await self.telegram.call(
                 "sendMessage", {"chat_id": self.config.family_chat_id, "text": text}
@@ -162,12 +192,17 @@ async def run_daily_scheduler(
     clock=None,
     sleep=asyncio.sleep,
     interval: float = 30,
+    progress=None,
 ):
     clock = clock or (lambda: local_now(config))
     alerted_day = None
     while True:
         try:
             await process_daily_once(config, publisher, state_dir=state_dir, now=clock())
+            if progress is not None:
+                await process_progress_once(
+                    config, publisher, progress, state_dir=state_dir, now=clock()
+                )
         except Exception as error:
             logger.error("Ошибка планировщика утреннего расписания.")
             day = clock().astimezone(ZoneInfo(config.timezone)).date()
@@ -188,3 +223,49 @@ async def stop_scheduler(task: asyncio.Task) -> None:
     task.cancel()
     with suppress(asyncio.CancelledError):
         await task
+
+
+async def process_progress_once(
+    config: Config,
+    schedules: SchedulePublisher,
+    progress,
+    *,
+    state_dir: Path = DAILY_STATE,
+    now: datetime | None = None,
+):
+    moment = (now or local_now(config)).astimezone(ZoneInfo(config.timezone))
+    if moment.weekday() >= 5:
+        return
+    cached = await asyncio.to_thread(schedules.store.load, moment.date())
+    class_due = classwork_due(config, cached) if cached is not None else None
+    homework_due = datetime.combine(moment.date(), time(17, 30), tzinfo=moment.tzinfo)
+    for kind, due in (("classwork", class_due), ("homework", homework_due)):
+        if due is None:
+            continue
+        receipt = await asyncio.to_thread(
+            claim_daily, config, state_dir=state_dir, now=moment, stage=kind, due_at=due
+        )
+        if receipt is None:
+            continue
+        try:
+            result = await progress.request(kind, manual=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            try:
+                await asyncio.to_thread(finish_daily, receipt, "failed")
+            except OSError:
+                logger.error("Не удалось сохранить статус отчёта успеваемости.")
+            await schedules.report_error(config.schedule_error_user_id, error)
+        else:
+            if isinstance(result, dict) and result.get("deferred"):
+                await asyncio.to_thread(receipt.unlink)
+                continue
+            state = "skipped" if isinstance(result, dict) and result.get("skipped") else "sent"
+            try:
+                await asyncio.to_thread(finish_daily, receipt, state)
+            except OSError:
+                await schedules.report_error(
+                    config.schedule_error_user_id,
+                    UserError("PROGRESS_STATE", "Не удалось сохранить статус отправки отчёта."),
+                )

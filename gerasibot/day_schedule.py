@@ -1,0 +1,71 @@
+"""Persist the verified school timetable used by all of today's reports."""
+
+import json
+import os
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from .config import ROOT, Config, UserError
+from .desktop import read_result
+from .schedule import validate_schedule
+
+
+def require_weekday(moment: datetime) -> None:
+    if moment.weekday() >= 5:
+        raise UserError("NON_WORKDAY", "Проверки Фоксфорда доступны с понедельника по пятницу.")
+
+
+def lesson_moment(config: Config, day, lesson: dict) -> datetime:
+    return datetime.fromisoformat(f"{day.isoformat()}T{lesson['start']}").replace(
+        tzinfo=ZoneInfo(config.timezone)
+    )
+
+
+def report_lessons(config: Config, schedule: dict, moment: datetime, *, manual: bool) -> list[dict]:
+    day = moment.astimezone(ZoneInfo(config.timezone)).date()
+    if schedule["date"] != day.isoformat():
+        raise UserError("SCHEDULE_STALE", "Сохранённое расписание относится к другому дню.")
+    return [
+        lesson
+        for lesson in schedule["lessons"]
+        if not lesson["cancelled"]
+        and (not manual or lesson_moment(config, day, lesson) + timedelta(minutes=45) <= moment)
+    ]
+
+
+def classwork_due(config: Config, schedule: dict) -> datetime | None:
+    lessons = [lesson for lesson in schedule["lessons"] if not lesson["cancelled"]]
+    if not lessons:
+        return None
+    day = datetime.fromisoformat(schedule["date"]).date()
+    return max(lesson_moment(config, day, lesson) for lesson in lessons) + timedelta(minutes=45)
+
+
+class DayScheduleStore:
+    def __init__(self, config: Config, directory: Path | None = None):
+        self.config = config
+        self.directory = directory if directory is not None else ROOT / ".local" / "day-schedules"
+
+    def load(self, day) -> dict | None:
+        value = read_result(self.directory / f"{day.isoformat()}.json")
+        if value is None:
+            return None
+        try:
+            return validate_schedule(value, value["request_id"], self.config, day)
+        except (UserError, KeyError, TypeError):
+            return None
+
+    def save(self, schedule: dict) -> None:
+        day = datetime.fromisoformat(schedule["date"]).date()
+        validate_schedule(schedule, schedule["request_id"], self.config, day)
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, temp = tempfile.mkstemp(dir=self.directory, prefix=".schedule-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                json.dump(schedule, file, ensure_ascii=False)
+            os.replace(temp, self.directory / f"{day.isoformat()}.json")
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)

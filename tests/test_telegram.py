@@ -105,7 +105,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             inspect.assert_not_awaited()
             method, params = telegram.call.call_args.args
             self.assertEqual(method, "sendMessage")
-            self.assertEqual(len(params["reply_markup"]["inline_keyboard"]), 2)
+            self.assertEqual(len(params["reply_markup"]["inline_keyboard"]), 4)
         finally:
             await handler.aclose()
 

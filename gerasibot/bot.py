@@ -9,6 +9,7 @@ from .account import format_account
 from .codex import assert_codex_login, inspect_account
 from .config import BUTTON_TEXT, SCHEDULE_BUTTON_TEXT, Config, UserError, load_environment
 from .desktop import inspect_desktop_account
+from .progress_delivery import ProgressPublisher
 from .schedule import inspect_desktop_schedule
 from .schedule_delivery import (
     SchedulePublisher,
@@ -22,6 +23,8 @@ logger = logging.getLogger(__name__)
 KEYBOARD = {
     "inline_keyboard": [
         [{"text": SCHEDULE_BUTTON_TEXT, "callback_data": "foxford_schedule"}],
+        [{"text": "Задания на уроках за сегодня", "callback_data": "foxford_classwork"}],
+        [{"text": "Домашка за сегодня", "callback_data": "foxford_homework"}],
         [{"text": BUTTON_TEXT, "callback_data": "foxford_account"}],
     ]
 }
@@ -34,11 +37,13 @@ class BotHandler:
         jobs: AccountRequests,
         config: Config,
         publisher: SchedulePublisher,
+        progress: ProgressPublisher | None = None,
     ):
         self.telegram = telegram
         self.jobs = jobs
         self.config = config
         self.publisher = publisher
+        self.progress = progress
         self.deliveries: dict[tuple[str, int], asyncio.Task] = {}
 
     async def handle(self, update: dict) -> None:
@@ -58,7 +63,11 @@ class BotHandler:
             chat_id = chat.get("id")
             action = callback.get("data")
             key = (action, chat_id)
-            supported = action in {"foxford_account", "foxford_schedule"} and chat_id is not None
+            supported = (
+                action
+                in {"foxford_account", "foxford_schedule", "foxford_classwork", "foxford_homework"}
+                and chat_id is not None
+            )
             accepted = supported and (key in self.deliveries or len(self.deliveries) < 100)
             await self.telegram.call(
                 "answerCallbackQuery",
@@ -66,8 +75,8 @@ class BotHandler:
                     "callback_query_id": callback["id"],
                     "text": (
                         (
-                            "Проверяю расписание. Ответ придёт в семейный чат."
-                            if action == "foxford_schedule"
+                            "Проверяю. Ответ придёт в семейный чат."
+                            if action != "foxford_account"
                             else "Проверяю аккаунт…"
                         )
                         if accepted
@@ -86,15 +95,15 @@ class BotHandler:
                 "sendMessage",
                 {
                     "chat_id": message["chat"]["id"],
-                    "text": "Расписание на сегодня отправляется в семейный чат. Выберите действие.",
+                    "text": "Расписание и отчёты отправляются в семейный чат. Для ручных отчётов учитываются уроки, с начала которых прошло 45 минут.",
                     "reply_markup": KEYBOARD,
                 },
             )
 
     async def _deliver(self, chat_id: int, action: str) -> None:
         try:
-            if action == "foxford_schedule":
-                await self._deliver_schedule(chat_id)
+            if action != "foxford_account":
+                await self._deliver_schedule(chat_id, action)
                 return
             try:
                 text = format_account(await self.jobs.request())
@@ -115,21 +124,37 @@ class BotHandler:
         finally:
             self.deliveries.pop((action, chat_id), None)
 
-    async def _deliver_schedule(self, chat_id: int) -> None:
+    async def _deliver_schedule(self, chat_id: int, action: str = "foxford_schedule") -> None:
+        label = {
+            "foxford_schedule": "расписание",
+            "foxford_classwork": "задания на уроках",
+            "foxford_homework": "домашнюю работу",
+        }[action]
         status = await self.telegram.call(
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": "Запрос принят. Проверяю расписание в Фоксфорде — это может занять несколько минут. Результат отправлю в семейный чат.",
+                "text": f"Запрос принят. Проверяю {label} в Фоксфорде — это может занять несколько минут. Результат отправлю в семейный чат.",
             },
         )
         try:
-            await self.publisher.request()
+            if action == "foxford_schedule":
+                await self.publisher.request()
+            elif self.progress is not None:
+                await self.progress.request(
+                    "classwork" if action == "foxford_classwork" else "homework", manual=True
+                )
+            else:
+                raise UserError("PROGRESS_UNAVAILABLE", "Отчёты пока недоступны.")
         except UserError as error:
-            logger.warning("Запрос расписания не завершён: %s.", error.code)
-            text = str(error) if error.code == "COOLDOWN" else format_schedule_error(error)
+            logger.warning("Проверка Фоксфорда не завершена: %s.", error.code)
+            text = (
+                str(error)
+                if error.code in {"COOLDOWN", "NON_WORKDAY", "NO_FINISHED_LESSONS"}
+                else format_schedule_error(error)
+            )
         except Exception as error:
-            logger.error("Не удалось завершить отправку расписания.")
+            logger.error("Не удалось завершить проверку Фоксфорда.")
             text = format_schedule_error(error)
         else:
             text = "Проверка завершена. Результат отправлен в семейный чат."
@@ -148,6 +173,8 @@ class BotHandler:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await self.publisher.aclose()
+        if self.progress is not None:
+            await self.progress.aclose()
 
 
 async def run_bot(config: Config) -> None:
@@ -186,15 +213,17 @@ async def run_bot(config: Config) -> None:
         publisher = SchedulePublisher(
             telegram, config, lambda day: inspect_desktop_schedule(config, day), browser_lock
         )
-        handler = BotHandler(telegram, jobs, config, publisher)
-        scheduler = asyncio.create_task(run_daily_scheduler(config, publisher))
+        progress = ProgressPublisher(telegram, config, publisher, browser_lock)
+        handler = BotHandler(telegram, jobs, config, publisher, progress)
+        scheduler = asyncio.create_task(run_daily_scheduler(config, publisher, progress=progress))
         logger.info(
             "Бот @%s запущен. Управление только для указанных администраторов в личных сообщениях.",
             me["username"],
         )
         logger.info("Режим Codex: %s.", config.backend)
         logger.info(
-            "Ежедневное расписание: 09:00, %s. Планировщик работает внутри бота.", config.timezone
+            "Будни, %s: расписание 09:00; задания после последнего урока +45 минут; домашка 17:30.",
+            config.timezone,
         )
         offset = 0
         try:

@@ -119,15 +119,15 @@ def validate_result(value: object, request_id: str) -> dict:
     return {key: value[key] for key in ("status", "name", "grade", "email")}
 
 
-def read_result(path: Path) -> object | None:
+def read_result(path: Path, limit: int = RESULT_LIMIT) -> object | None:
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "r", encoding="utf-8") as file:
             info = os.fstat(file.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > RESULT_LIMIT:
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
                 raise UserError(
                     "DESKTOP_RESULT", "Файл ответа настольного Codex имеет неверный размер или тип."
                 )
-            content = file.read(RESULT_LIMIT + 1)
+            content = file.read(limit + 1)
     except FileNotFoundError:
         return None
     except (OSError, UnicodeError):
@@ -150,6 +150,7 @@ async def run_desktop_job(
     jobs_dir: Path | None = None,
     poll_interval: float = 0.5,
     now=time.monotonic,
+    result_limit: int = RESULT_LIMIT,
 ) -> dict:
     config.require_desktop_thread()
     root = jobs_dir if jobs_dir is not None else ROOT / ".local" / "desktop-jobs"
@@ -163,7 +164,7 @@ async def run_desktop_job(
         await queue(config, prompt_builder(request_id, result_path))
         deadline = now() + config.desktop_timeout
         while now() < deadline:
-            value = await asyncio.to_thread(read_result, result_path)
+            value = await asyncio.to_thread(read_result, result_path, result_limit)
             if value is not None:
                 result = validator(value, request_id)
                 logger.info("Получен и проверен результат из Codex.")

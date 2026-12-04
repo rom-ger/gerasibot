@@ -57,6 +57,7 @@ class Config:
     timezone: str = "Europe/Moscow"
     child_name: str = "Ирэна"
     schedule_error_user_id: int = 189815350
+    progress_timeout: int = 900
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Config":
@@ -139,6 +140,7 @@ class Config:
             timezone=timezone,
             child_name=env.get("CHILD_NAME") or "Ирэна",
             schedule_error_user_id=schedule_error_user_id,
+            progress_timeout=_seconds(env, "CODEX_PROGRESS_TIMEOUT_SECONDS", 900),
         )
 
     def require_family_settings(self) -> None:
