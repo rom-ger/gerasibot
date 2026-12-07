@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from .config import ROOT, Config, UserError
 from .desktop import read_result
-from .schedule import validate_schedule
+from .schedule import filter_schedule, is_ignored_subject, validate_schedule
 
 
 def require_weekday(moment: datetime) -> None:
@@ -31,12 +31,17 @@ def report_lessons(config: Config, schedule: dict, moment: datetime, *, manual: 
         lesson
         for lesson in schedule["lessons"]
         if not lesson["cancelled"]
+        and not is_ignored_subject(lesson["subject"])
         and (not manual or lesson_moment(config, day, lesson) + timedelta(minutes=45) <= moment)
     ]
 
 
 def classwork_due(config: Config, schedule: dict) -> datetime | None:
-    lessons = [lesson for lesson in schedule["lessons"] if not lesson["cancelled"]]
+    lessons = [
+        lesson
+        for lesson in schedule["lessons"]
+        if not lesson["cancelled"] and not is_ignored_subject(lesson["subject"])
+    ]
     if not lessons:
         return None
     day = datetime.fromisoformat(schedule["date"]).date()
@@ -46,6 +51,8 @@ def classwork_due(config: Config, schedule: dict) -> datetime | None:
 class DayScheduleStore:
     def __init__(self, config: Config, directory: Path | None = None):
         self.config = config
+        # Retain today's old timetable for scheduler deadlines during the API migration.
+        # SchedulePublisher refreshes it from the API before using it for a report.
         self.directory = directory if directory is not None else ROOT / ".local" / "day-schedules"
 
     def load(self, day) -> dict | None:
@@ -53,7 +60,7 @@ class DayScheduleStore:
         if value is None:
             return None
         try:
-            return validate_schedule(value, value["request_id"], self.config, day)
+            return filter_schedule(validate_schedule(value, value["request_id"], self.config, day))
         except (UserError, KeyError, TypeError):
             return None
 

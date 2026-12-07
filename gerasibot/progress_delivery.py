@@ -1,4 +1,4 @@
-"""Share report requests, preserve browser serialization, publish successful reports only."""
+"""Share report requests, serialize session access, publish successful reports only."""
 
 import asyncio
 import logging
@@ -6,7 +6,8 @@ from zoneinfo import ZoneInfo
 
 from .config import Config, UserError
 from .day_schedule import classwork_due, report_lessons, require_weekday
-from .progress import KINDS, format_progress, inspect_desktop_progress
+from .progress import KINDS, format_progress
+from .schedule import lesson_identity
 from .telegram import AccountRequests
 
 logger = logging.getLogger(__name__)
@@ -20,7 +21,7 @@ class ProgressPublisher:
         schedules,
         browser_lock: asyncio.Lock,
         *,
-        inspect=inspect_desktop_progress,
+        inspect,
         clock=None,
     ):
         self.telegram = telegram
@@ -51,7 +52,7 @@ class ProgressPublisher:
                 )
             return {"skipped": True}
         day = moment.date()
-        key = (kind, day, tuple((row["subject"], row["start"]) for row in targets))
+        key = (kind, day, tuple(lesson_identity(row) for row in targets))
         self.jobs = {
             k: v
             for k, v in self.jobs.items()

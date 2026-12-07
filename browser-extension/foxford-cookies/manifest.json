@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "ГерасиБот — cookies Фоксфорда",
+  "version": "0.1.0",
+  "description": "Передаёт cookies Фоксфорда только локальному семейному боту.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAus4BxXZYvgQ6TmkCW1qwZqYlmqw6lIvam3nT49qIZgqqIAvmdd21SufhJ18oaTxNymq5rtBdqOOc7OhcxmZdvSQknZG+MDMZupYCe2ATjJwzQbGlPcnRB8NJFHgckZkKBm8qdRxwi25SoNZCIRZxhQQGiXN/CISE0jmUM4rYu1atEgvGLZRPsgw+m4nA/6L91ds/Fi74ggzHGtpvBFAU1nEqX3QlFMxCCTzElM9nQJ7OGHJkYJ2THSR5UsQnUJzXv3FpJjm/6t1q3wZQLpEdx6W83t7qjje0kFNZRUSrPwcN8ujET5oNKfeSQV/tu/6fSZwmJnrP/G3lpN0u53/pewIDAQAB",
+  "permissions": ["cookies", "alarms", "storage"],
+  "host_permissions": ["https://foxford.ru/*", "http://127.0.0.1/*"],
+  "background": {"service_worker": "background.js"},
+  "action": {"default_popup": "popup.html"},
+  "incognito": "not_allowed"
+}

@@ -1,0 +1,47 @@
+[
+  {
+    "id": 131407,
+    "number": 1,
+    "name": "Масса",
+    "task_required": true,
+    "task_type": "regular",
+    "status": "failed",
+    "difficulty": "easy"
+  },
+  {
+    "id": 131409,
+    "number": 2,
+    "name": "Больше массы",
+    "task_required": true,
+    "task_type": "regular",
+    "status": "failed",
+    "difficulty": "normal"
+  },
+  {
+    "id": 131413,
+    "number": 3,
+    "name": "Единицы площади",
+    "task_required": true,
+    "task_type": "regular",
+    "status": "partially",
+    "difficulty": "normal"
+  },
+  {
+    "id": 131411,
+    "number": 4,
+    "name": "Сложное взвешивание",
+    "task_required": false,
+    "task_type": "regular",
+    "status": "solved",
+    "difficulty": "normal"
+  },
+  {
+    "id": 131647,
+    "number": 5,
+    "name": "Выбери ёмкости",
+    "task_required": false,
+    "task_type": "regular",
+    "status": "solved",
+    "difficulty": "hard"
+  }
+]

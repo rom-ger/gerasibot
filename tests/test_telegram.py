@@ -90,8 +90,8 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_arbitrary_text_only_shows_menu(self):
         telegram = AsyncMock()
-        inspect = AsyncMock(return_value=ACCOUNT)
-        handler = BotHandler(telegram, AccountRequests(inspect, 0), CONFIG, AsyncMock())
+        publisher = AsyncMock()
+        handler = BotHandler(telegram, CONFIG, publisher)
         try:
             await handler.handle(
                 {
@@ -102,24 +102,18 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                     }
                 }
             )
-            inspect.assert_not_awaited()
+            publisher.request.assert_not_awaited()
             method, params = telegram.call.call_args.args
             self.assertEqual(method, "sendMessage")
-            self.assertEqual(len(params["reply_markup"]["inline_keyboard"]), 4)
+            self.assertEqual(len(params["reply_markup"]["inline_keyboard"]), 3)
         finally:
             await handler.aclose()
 
-    async def test_account_button_is_available_to_both_admins_without_blocking_polling(self):
+    async def test_old_account_buttons_do_not_start_jobs_for_either_admin(self):
         telegram = AsyncMock()
-        started = asyncio.Event()
-        completed = asyncio.Event()
-
-        async def inspect():
-            started.set()
-            await completed.wait()
-            return ACCOUNT
-
-        handler = BotHandler(telegram, AccountRequests(inspect, 0), CONFIG, AsyncMock())
+        publisher = AsyncMock()
+        progress = AsyncMock()
+        handler = BotHandler(telegram, CONFIG, publisher, progress)
         try:
             for chat_id in (123, 456):
                 await handler.handle(
@@ -132,18 +126,12 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
                         }
                     }
                 )
-            await started.wait()
-            self.assertEqual(len(handler.deliveries), 2)
+            self.assertEqual(handler.deliveries, {})
             self.assertEqual(telegram.call.await_count, 2)
-            tasks = list(handler.deliveries.values())
-            completed.set()
-            await asyncio.gather(*tasks)
-            sent = [
-                call.args[1]
-                for call in telegram.call.call_args_list
-                if call.args[0] == "sendMessage"
-            ]
-            self.assertEqual({reply["chat_id"] for reply in sent}, {123, 456})
-            self.assertTrue(all("Тестовый ученик" in reply["text"] for reply in sent))
+            publisher.request.assert_not_awaited()
+            progress.request.assert_not_awaited()
+            for call in telegram.call.call_args_list:
+                self.assertEqual(call.args[0], "answerCallbackQuery")
+                self.assertIn("/start", call.args[1]["text"])
         finally:
             await handler.aclose()

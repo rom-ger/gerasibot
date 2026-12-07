@@ -1,4 +1,4 @@
-"""Read visual task outcomes with desktop Codex and render compact family reports."""
+"""Validate lesson results and render compact reports, retaining legacy diagnostics."""
 
 import json
 from collections import Counter
@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .config import Config, UserError
 from .desktop import run_desktop_job
+from .schedule import lesson_identity
 
 KINDS = {"classwork", "homework"}
 OUTCOMES = ("excellent", "mistakes", "incorrect", "pending")
@@ -81,10 +82,11 @@ https://foxford.ru/elementary/dashboard, убедись в авторизаци�
 Меняй только файл результата. После записи кратко ответь, какие встроенные инструменты использованы.'''
 
 
-def _tasks(value: object) -> list[dict]:
+def _tasks(value: object, *, homework: bool = False) -> list[dict]:
     if not isinstance(value, list) or len(value) > 100:
         raise UserError("PROGRESS_RESULT", "Не подтверждён полный список заданий.")
     seen = set()
+    allowed = (*OUTCOMES, "unavailable") if homework else OUTCOMES
     for task in value:
         if (
             not isinstance(task, dict)
@@ -92,7 +94,7 @@ def _tasks(value: object) -> list[dict]:
             or type(task["number"]) is not int
             or not 1 <= task["number"] <= 500
             or task["number"] in seen
-            or task["status"] not in OUTCOMES
+            or task["status"] not in allowed
             or not isinstance(task["title"], str)
             or len(task["title"]) > 120
         ):
@@ -111,7 +113,7 @@ def validate_progress(
         raise invalid()
     if (
         value["request_id"] != request_id
-        or value["source"] != "computer_use"
+        or value["source"] not in {"computer_use", "api"}
         or value["kind"] != kind
     ):
         raise invalid("Ответ не соответствует текущему отчёту.")
@@ -131,15 +133,18 @@ def validate_progress(
     rows = value["lessons"]
     if not isinstance(rows, list) or len(rows) != len(lessons):
         raise invalid()
-    expected = {(row["subject"], row["start"]) for row in lessons}
+    api = value["source"] == "api"
+    expected = {lesson_identity(row) for row in lessons}
     seen = set()
     count = 0
     for row in rows:
         fields = (
-            {"completed", "total", "tasks"}
+            {"completed", "total", "counts" if api else "tasks"}
             if kind == "classwork"
             else {"required", "extra", "required_verified", "extra_verified"}
         )
+        if api:
+            fields = fields | {"lesson_id"}
         if not isinstance(row, dict) or set(row) != BASE_LESSON_KEYS | fields:
             raise invalid()
         if (
@@ -147,25 +152,42 @@ def validate_progress(
             or len(row["topic"]) > 160
         ):
             raise invalid()
-        identity = (row["subject"], row["start"])
+        if api and (type(row["lesson_id"]) is not int or row["lesson_id"] <= 0):
+            raise invalid()
+        identity = lesson_identity(row)
         if identity not in expected or identity in seen:
             raise invalid("Результаты относятся к другому уроку или повторяются.")
         seen.add(identity)
         if kind == "classwork":
-            tasks = _tasks(row["tasks"])
-            done = sum(task["status"] != "pending" for task in tasks)
+            if api:
+                counts = row["counts"]
+                if (
+                    not isinstance(counts, dict)
+                    or set(counts) != set(OUTCOMES)
+                    or any(type(n) is not int or not 0 <= n <= 500 for n in counts.values())
+                ):
+                    raise invalid("Не удалось подтвердить счётчики результатов заданий.")
+                total = sum(counts.values())
+                done = total - counts["pending"]
+            else:
+                tasks = _tasks(row["tasks"])
+                total = len(tasks)
+                done = sum(task["status"] != "pending" for task in tasks)
             if (
                 type(row["completed"]) is not int
                 or type(row["total"]) is not int
-                or row["total"] != len(tasks)
+                or row["total"] != total
                 or row["completed"] != done
             ):
-                raise invalid("Счётчик заданий не совпадает с цветными результатами.")
-            count += len(tasks)
+                raise invalid("Счётчик заданий не совпадает с результатами.")
+            count += total
         else:
             if row["required_verified"] is not True or row["extra_verified"] is not True:
                 raise invalid("Не подтверждена полнота обязательных и дополнительных заданий.")
-            required, extra = _tasks(row["required"]), _tasks(row["extra"])
+            required, extra = (
+                _tasks(row["required"], homework=True),
+                _tasks(row["extra"], homework=True),
+            )
             count += len(required) + len(extra)
     if count > 500:
         raise invalid("Слишком много заданий в одном отчёте.")
@@ -173,27 +195,41 @@ def validate_progress(
 
 
 def performance_percent(tasks: list[dict]) -> int | None:
-    if not tasks:
+    return counts_percent(Counter(task["status"] for task in tasks))
+
+
+def counts_percent(counts: dict[str, int]) -> int | None:
+    # Locked homework is not a missed answer and must not reduce the score.
+    total = sum(count for status, count in counts.items() if status in SCORE_WEIGHTS)
+    if not total:
         return None
-    points = sum(SCORE_WEIGHTS[task["status"]] for task in tasks)
-    maximum = 2 * len(tasks)
+    points = sum(
+        SCORE_WEIGHTS[status] * count for status, count in counts.items() if status in SCORE_WEIGHTS
+    )
+    maximum = 2 * total
     return (points * 100 + maximum // 2) // maximum
 
 
-def _lesson_tasks(row: dict, *, homework: bool) -> list[dict]:
+def _lesson_counts(row: dict, *, homework: bool) -> dict[str, int]:
     if homework:
-        return [*row["required"], *row["extra"]]
-    return row["tasks"]
+        tasks = [*row["required"], *row["extra"]]
+    elif "counts" in row:
+        return row["counts"]
+    else:
+        tasks = row["tasks"]
+    return dict(Counter(task["status"] for task in tasks))
 
 
-def _outcome_lines(tasks: list[dict], *, homework: bool) -> list[str]:
+def _outcome_lines(counts: dict[str, int], *, homework: bool) -> list[str]:
     labels = ("без ошибок", "частично верно" if homework else "с ошибками", "неверно", "без ответа")
     symbols = ("🟢", "🟠", "🔴", "⚪")
     lines = []
     for status, symbol, label in zip(OUTCOMES, symbols, labels, strict=True):
-        numbers = sorted(task["number"] for task in tasks if task["status"] == status)
-        if numbers:
-            lines.append(f"{symbol} №{', '.join(map(str, numbers))} — {label}")
+        count = counts.get(status, 0)
+        if count:
+            lines.append(f"{symbol} {label.capitalize()}: {count}")
+    if homework and counts.get("unavailable", 0):
+        lines.append(f"🔒 Пока недоступно: {counts['unavailable']}")
     return lines
 
 
@@ -202,36 +238,44 @@ def format_progress(value: dict, config: Config) -> list[str]:
     day = datetime.fromisoformat(value["date"])
     heading = ("🏠 Домашние задания" if homework else "📝 Задания на уроках") + f" · {day:%d.%m.%Y}"
     heading += f"\n{config.child_name}"
-    day_tasks = [task for row in value["lessons"] for task in _lesson_tasks(row, homework=homework)]
-    day_percent = performance_percent(day_tasks)
+    day_counts = Counter()
+    for row in value["lessons"]:
+        day_counts.update(_lesson_counts(row, homework=homework))
+    day_percent = counts_percent(day_counts)
     if day_percent is not None:
         heading += f"\nУспеваемость: {day_percent}%"
     names = Counter(row["subject"] for row in value["lessons"])
+    identities = Counter((row["subject"], row["start"]) for row in value["lessons"])
     blocks = []
     for row in value["lessons"]:
         title = "📘 " + row["subject"] + (f" · {row['start']}" if names[row["subject"]] > 1 else "")
+        if identities[(row["subject"], row["start"])] > 1 and row.get("topic"):
+            title += "\n" + row["topic"]
         lines = [title]
-        lesson_percent = performance_percent(_lesson_tasks(row, homework=homework))
+        lesson_counts = _lesson_counts(row, homework=homework)
+        lesson_percent = counts_percent(lesson_counts)
         if lesson_percent is not None:
             lines.append(f"Успеваемость: {lesson_percent}%")
         if homework:
             for key, label in (("required", "Обязательные"), ("extra", "Дополнительные")):
                 tasks = row[key]
-                done = sum(task["status"] != "pending" for task in tasks)
+                done = sum(task["status"] not in {"pending", "unavailable"} for task in tasks)
                 if tasks:
-                    lines.append(
-                        f"{label}: ответы на {done} из {len(tasks)} · {performance_percent(tasks)}%"
-                    )
+                    percent = performance_percent(tasks)
+                    score = f" · {percent}%" if percent is not None else ""
+                    lines.append(f"{label}: ответы на {done} из {len(tasks)}{score}")
                 else:
                     lines.append(f"{label}: заданий нет")
-                lines.extend(_outcome_lines(tasks, homework=True))
+                lines.extend(
+                    _outcome_lines(Counter(task["status"] for task in tasks), homework=True)
+                )
         else:
             lines.append(
                 f"Ответы на {row['completed']} из {row['total']}"
                 if row["total"]
                 else "Заданий на уроке нет"
             )
-            lines.extend(_outcome_lines(row["tasks"], homework=False))
+            lines.extend(_outcome_lines(lesson_counts, homework=False))
         blocks.append("\n".join(lines))
     messages = []
     current = heading

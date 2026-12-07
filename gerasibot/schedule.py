@@ -1,4 +1,4 @@
-"""Read and validate one day of Foxford school lessons through desktop Codex."""
+"""Validate and format one school day; legacy desktop inspection is kept for diagnostics."""
 
 import re
 from datetime import date
@@ -22,6 +22,25 @@ SCHEDULE_KEYS = {
     "source",
 }
 LESSON_KEYS = {"subject", "start", "cancelled"}
+API_LESSON_KEYS = LESSON_KEYS | {"lesson_id", "detail_path", "topic"}
+
+
+def lesson_identity(lesson: dict) -> tuple:
+    return (lesson.get("lesson_id"), lesson["subject"], lesson["start"])
+
+
+def is_ignored_subject(subject: object) -> bool:
+    return (
+        isinstance(subject, str)
+        and " ".join(subject.casefold().replace("ё", "е").split()) == "тренажеры"
+    )
+
+
+def filter_schedule(value: dict) -> dict:
+    return {
+        **value,
+        "lessons": [row for row in value["lessons"] if not is_ignored_subject(row["subject"])],
+    }
 
 
 def build_schedule_prompt(config: Config, day: date, request_id: str, result_path: Path) -> str:
@@ -67,7 +86,7 @@ def validate_schedule(value: object, request_id: str, config: Config, day: date)
 
     if not isinstance(value, dict) or set(value) != SCHEDULE_KEYS:
         raise invalid()
-    if value["request_id"] != request_id or value["source"] != "computer_use":
+    if value["request_id"] != request_id or value["source"] not in {"computer_use", "api"}:
         raise invalid("Ответ расписания не соответствует текущему заданию.")
     if not _text(value["message"], 1000):
         raise invalid()
@@ -96,8 +115,20 @@ def validate_schedule(value: object, request_id: str, config: Config, day: date)
         raise invalid()
     seen = set()
     for lesson in lessons:
-        if not isinstance(lesson, dict) or set(lesson) != LESSON_KEYS:
+        fields = API_LESSON_KEYS if value["source"] == "api" else LESSON_KEYS
+        if not isinstance(lesson, dict) or set(lesson) != fields:
             raise invalid()
+        if value["source"] == "api" and (
+            type(lesson["lesson_id"]) is not int
+            or not 1 <= lesson["lesson_id"] <= 10**15
+            or not _text(lesson["topic"], 160)
+            or not isinstance(lesson["detail_path"], str)
+            or not re.fullmatch(
+                r"/api/user/calendar/items/course_lessons/[1-9]\d*\?user_id=[1-9]\d*",
+                lesson["detail_path"],
+            )
+        ):
+            raise invalid("Не удалось подтвердить API-идентификатор урока.")
         if (
             not _text(lesson["subject"], 120, required=True)
             or type(lesson["cancelled"]) is not bool
@@ -106,7 +137,7 @@ def validate_schedule(value: object, request_id: str, config: Config, day: date)
         text = lesson["start"]
         if not isinstance(text, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", text):
             raise invalid(f"Не удалось подтвердить время начала урока «{lesson['subject']}».")
-        identity = (lesson["subject"].strip().casefold(), lesson["start"])
+        identity = (lesson.get("lesson_id"), lesson["subject"].strip().casefold(), lesson["start"])
         if identity in seen:
             raise invalid("В результате повторяется одно и то же занятие.")
         seen.add(identity)
@@ -125,9 +156,11 @@ def format_schedule(value: dict, config: Config) -> str:
         "",
     ]
     for lesson in value["lessons"]:
+        if is_ignored_subject(lesson["subject"]):
+            continue
         cancelled = " — отменён" if lesson["cancelled"] else ""
         lines.append(f"{lesson['start']} · {lesson['subject']}{cancelled}")
-    if not value["lessons"]:
+    if not any(not is_ignored_subject(row["subject"]) for row in value["lessons"]):
         lines.append("Сегодня уроков по школьной программе нет.")
     text = "\n".join(lines)
     if len(text) > 4000:

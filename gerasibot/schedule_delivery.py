@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from .config import ROOT, Config, UserError
 from .day_schedule import DayScheduleStore, classwork_due, require_weekday
-from .schedule import format_schedule
+from .schedule import filter_schedule, format_schedule
 from .telegram import AccountRequests, Telegram
 
 logger = logging.getLogger(__name__)
@@ -84,6 +84,7 @@ class SchedulePublisher:
         *,
         clock=None,
         store=None,
+        cache_source: str | None = None,
     ):
         self.telegram = telegram
         self.config = config
@@ -92,6 +93,7 @@ class SchedulePublisher:
         self.clock = clock or (lambda: local_now(config))
         self.jobs = AccountRequests(self._publish, config.cooldown)
         self.store = store if store is not None else DayScheduleStore(config)
+        self.cache_source = cache_source
         self._schedule_lock = asyncio.Lock()
 
     def today(self):
@@ -106,10 +108,12 @@ class SchedulePublisher:
             require_weekday(self.clock().astimezone(ZoneInfo(self.config.timezone)))
             day = self.today()
             cached = None if refresh else await asyncio.to_thread(self.store.load, day)
-            if cached is not None:
+            if cached is not None and (
+                self.cache_source is None or cached.get("source") == self.cache_source
+            ):
                 return cached
             async with self.browser_lock:
-                result = await self.inspect(day)
+                result = filter_schedule(await self.inspect(day))
             if self.today() != day:
                 raise UserError(
                     "SCHEDULE_STALE", "За время проверки сменилась дата. Повторите запрос."

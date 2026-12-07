@@ -1,0 +1,47 @@
+[
+  {
+    "id": 263584,
+    "number": 1,
+    "name": "Природные богатства",
+    "task_required": true,
+    "task_type": "regular",
+    "status": "not_started",
+    "difficulty": "entry"
+  },
+  {
+    "id": 263566,
+    "number": 2,
+    "name": "Полезные ископаемые ",
+    "task_required": true,
+    "task_type": "regular",
+    "status": "not_started",
+    "difficulty": "normal"
+  },
+  {
+    "id": 263562,
+    "number": 3,
+    "name": "Выбери верное ",
+    "task_required": true,
+    "task_type": "regular",
+    "status": "not_started",
+    "difficulty": "easy"
+  },
+  {
+    "id": 263576,
+    "number": 4,
+    "name": "Применение полезных ископаемых",
+    "task_required": true,
+    "task_type": "regular",
+    "status": "not_started",
+    "difficulty": "normal"
+  },
+  {
+    "id": 404450,
+    "number": 5,
+    "name": "Полезные ископаемые",
+    "task_required": true,
+    "task_type": "regular",
+    "status": "not_started",
+    "difficulty": "normal"
+  }
+]

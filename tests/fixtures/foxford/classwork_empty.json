@@ -1,0 +1,15 @@
+{
+  "visiting_state": "unvisited",
+  "classwork": {
+    "solved_tasks_count": 0,
+    "partially_tasks_count": 0,
+    "failed_tasks_count": 0,
+    "tasks_count": 0
+  },
+  "homework": {
+    "solved_tasks_count": 0,
+    "partially_tasks_count": 0,
+    "failed_tasks_count": 0,
+    "tasks_count": 0
+  }
+}

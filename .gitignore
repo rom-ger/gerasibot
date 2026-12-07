@@ -9,3 +9,4 @@ __pycache__/
 .local/
 *.log
 .DS_Store
+/запросы/*.har

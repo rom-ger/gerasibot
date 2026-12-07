@@ -1,7 +1,7 @@
 [project]
 name = "gerasibot"
 version = "0.1.0"
-description = "Семейный Telegram-бот с локальным Codex и Яндекс Браузером"
+description = "Семейный Telegram-бот с API Фоксфорда"
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.28,<1",

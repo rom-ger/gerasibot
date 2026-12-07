@@ -5,19 +5,18 @@ import sys
 
 import httpx
 
-from .account import format_account
-from .codex import assert_codex_login, inspect_account
-from .config import BUTTON_TEXT, SCHEDULE_BUTTON_TEXT, Config, UserError, load_environment
-from .desktop import inspect_desktop_account
+from .config import SCHEDULE_BUTTON_TEXT, Config, UserError, load_environment
+from .cookie_bridge import cookie_bridge
+from .foxford_api import FoxfordAPI
+from .photo_requests import PhotoRequests
 from .progress_delivery import ProgressPublisher
-from .schedule import inspect_desktop_schedule
 from .schedule_delivery import (
     SchedulePublisher,
     format_schedule_error,
     run_daily_scheduler,
     stop_scheduler,
 )
-from .telegram import AccountRequests, Telegram
+from .telegram import Telegram
 
 logger = logging.getLogger(__name__)
 KEYBOARD = {
@@ -25,7 +24,6 @@ KEYBOARD = {
         [{"text": SCHEDULE_BUTTON_TEXT, "callback_data": "foxford_schedule"}],
         [{"text": "Задания на уроках за сегодня", "callback_data": "foxford_classwork"}],
         [{"text": "Домашка за сегодня", "callback_data": "foxford_homework"}],
-        [{"text": BUTTON_TEXT, "callback_data": "foxford_account"}],
     ]
 }
 
@@ -34,16 +32,16 @@ class BotHandler:
     def __init__(
         self,
         telegram: Telegram,
-        jobs: AccountRequests,
         config: Config,
         publisher: SchedulePublisher,
         progress: ProgressPublisher | None = None,
+        photos: PhotoRequests | None = None,
     ):
         self.telegram = telegram
-        self.jobs = jobs
         self.config = config
         self.publisher = publisher
         self.progress = progress
+        self.photos = photos
         self.deliveries: dict[tuple[str, int], asyncio.Task] = {}
 
     async def handle(self, update: dict) -> None:
@@ -51,6 +49,39 @@ class BotHandler:
         message = callback.get("message", {}) if callback else update.get("message", {})
         sender = callback.get("from", {}) if callback else message.get("from", {})
         chat = message.get("chat", {})
+        if (
+            not callback
+            and chat.get("type") == "private"
+            and type(sender.get("id")) is int
+            and chat.get("id") == sender["id"]
+            and sender["id"] in self.config.admin_ids | self.config.photo_user_ids
+        ):
+            try:
+                if self.photos is not None and await self.photos.handle(message):
+                    return
+            except Exception:
+                logger.error("Не удалось принять сообщение для проверки фото.")
+                try:
+                    await self.telegram.call(
+                        "sendMessage",
+                        {
+                            "chat_id": self.config.schedule_error_user_id,
+                            "text": "Не удалось принять заявку на проверку фото. Проверьте свободное место и повторите отправку фотографий.",
+                        },
+                    )
+                except Exception:
+                    logger.error("Не удалось уведомить родителя об ошибке приёма фото.")
+                return
+            if sender["id"] not in self.config.admin_ids:
+                if message.get("text") or message.get("photo"):
+                    await self.telegram.call(
+                        "sendMessage",
+                        {
+                            "chat_id": chat["id"],
+                            "text": "Пришли фото или альбом с подписью «проверь» — я проверю домашнюю работу. Если я задам вопрос, ответь именно на сообщение с этим вопросом в течение 30 минут.",
+                        },
+                    )
+                return
         # Fail closed for all group messages/callbacks, non-admins and missing sender data.
         if (
             chat.get("type") != "private"
@@ -64,8 +95,7 @@ class BotHandler:
             action = callback.get("data")
             key = (action, chat_id)
             supported = (
-                action
-                in {"foxford_account", "foxford_schedule", "foxford_classwork", "foxford_homework"}
+                action in {"foxford_schedule", "foxford_classwork", "foxford_homework"}
                 and chat_id is not None
             )
             accepted = supported and (key in self.deliveries or len(self.deliveries) < 100)
@@ -74,11 +104,7 @@ class BotHandler:
                 {
                     "callback_query_id": callback["id"],
                     "text": (
-                        (
-                            "Проверяю. Ответ придёт в семейный чат."
-                            if action != "foxford_account"
-                            else "Проверяю аккаунт…"
-                        )
+                        "Проверяю. Ответ придёт в семейный чат."
                         if accepted
                         else "Бот занят. Повторите запрос позже."
                     )
@@ -102,23 +128,7 @@ class BotHandler:
 
     async def _deliver(self, chat_id: int, action: str) -> None:
         try:
-            if action != "foxford_account":
-                await self._deliver_schedule(chat_id, action)
-                return
-            try:
-                text = format_account(await self.jobs.request())
-            except UserError as error:
-                text = str(error)
-            except Exception:
-                text = "Не удалось проверить аккаунт. Повторите запрос позже."
-            await self.telegram.call(
-                "sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": text,
-                    "reply_markup": KEYBOARD,
-                },
-            )
+            await self._deliver_schedule(chat_id, action)
         except Exception:
             logger.error("Не удалось доставить ответ Telegram.")
         finally:
@@ -134,7 +144,7 @@ class BotHandler:
             "sendMessage",
             {
                 "chat_id": chat_id,
-                "text": f"Запрос принят. Проверяю {label} в Фоксфорде — это может занять несколько минут. Результат отправлю в семейный чат.",
+                "text": f"Запрос принят. Получаю {label} в Фоксфорде. Результат отправлю в семейный чат.",
             },
         )
         try:
@@ -167,7 +177,8 @@ class BotHandler:
             await self.telegram.call("sendMessage", {"chat_id": chat_id, "text": text})
 
     async def aclose(self) -> None:
-        await self.jobs.aclose()
+        if self.photos is not None:
+            await self.photos.aclose()
         tasks = list(self.deliveries.values())
         for task in tasks:
             task.cancel()
@@ -180,13 +191,11 @@ class BotHandler:
 async def run_bot(config: Config) -> None:
     config.require_token()
     config.require_family_settings()
-    if config.backend == "desktop":
-        config.require_desktop_thread()
-        inspect = inspect_desktop_account
-    else:
-        await assert_codex_login(config)
-        inspect = inspect_account
-    async with httpx.AsyncClient() as client:
+    async with (
+        httpx.AsyncClient() as client,
+        httpx.AsyncClient(follow_redirects=False) as api_client,
+    ):
+        foxford = FoxfordAPI(config, api_client)
         telegram = Telegram(config.token, client)
         me = await telegram.call("getMe")
         webhook = await telegram.call("getWebhookInfo")
@@ -205,22 +214,28 @@ async def run_bot(config: Config) -> None:
             )
         browser_lock = asyncio.Lock()
 
-        async def inspect_locked():
-            async with browser_lock:
-                return await inspect(config)
-
-        jobs = AccountRequests(inspect_locked, config.cooldown)
         publisher = SchedulePublisher(
-            telegram, config, lambda day: inspect_desktop_schedule(config, day), browser_lock
+            telegram, config, foxford.schedule, browser_lock, cache_source="api"
         )
-        progress = ProgressPublisher(telegram, config, publisher, browser_lock)
-        handler = BotHandler(telegram, jobs, config, publisher, progress)
+        progress = ProgressPublisher(
+            telegram,
+            config,
+            publisher,
+            browser_lock,
+            inspect=lambda _config, day, kind, lessons: foxford.progress(day, kind, lessons),
+        )
+        photos = PhotoRequests(telegram, config)
+        await photos.start()
+        handler = BotHandler(telegram, config, publisher, progress, photos)
         scheduler = asyncio.create_task(run_daily_scheduler(config, publisher, progress=progress))
         logger.info(
             "Бот @%s запущен. Управление только для указанных администраторов в личных сообщениях.",
             me["username"],
         )
-        logger.info("Режим Codex: %s.", config.backend)
+        logger.info("Источник данных Фоксфорда: API.")
+        logger.info(
+            "Проверка фото в личных сообщениях: подпись «проверь»; ожидание уточнения — 30 минут."
+        )
         logger.info(
             "Будни, %s: расписание 09:00; задания после последнего урока +45 минут; домашка 17:30.",
             config.timezone,
@@ -261,6 +276,11 @@ async def run_bot(config: Config) -> None:
 
 async def _main() -> None:
     config = Config.from_env()
+    with cookie_bridge():
+        await _run_until_stopped(config)
+
+
+async def _run_until_stopped(config: Config) -> None:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     installed = []

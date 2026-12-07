@@ -22,7 +22,6 @@ from gerasibot.schedule_delivery import (
     run_daily_scheduler,
     scheduler_delay,
 )
-from gerasibot.telegram import AccountRequests
 
 MORNING = datetime(2026, 12, 4, 9, tzinfo=ZoneInfo("Europe/Moscow"))
 
@@ -128,8 +127,7 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_admins_in_private_messages_get_any_response(self):
         publisher = self.make_publisher()
-        account = AsyncMock()
-        handler = BotHandler(self.telegram, AccountRequests(account, 0), CONFIG, publisher)
+        handler = BotHandler(self.telegram, CONFIG, publisher)
         try:
             for update in (
                 message(999),
@@ -144,7 +142,6 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 await handler.handle(update)
             self.telegram.call.assert_not_awaited()
             self.inspect.assert_not_awaited()
-            account.assert_not_awaited()
             self.assertEqual(handler.deliveries, {})
             for admin in (123, 456):
                 await handler.handle(message(admin))
@@ -162,7 +159,7 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
             return SCHEDULE
 
         publisher = self.make_publisher(inspect=AsyncMock(side_effect=inspect))
-        handler = BotHandler(self.telegram, AccountRequests(AsyncMock(), 0), CONFIG, publisher)
+        handler = BotHandler(self.telegram, CONFIG, publisher)
         try:
             await handler.handle(callback(123))
             await handler.handle(callback(456))
@@ -260,7 +257,7 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         telegram.call.side_effect = call
         publisher = self.make_publisher(telegram=telegram)
-        handler = BotHandler(telegram, AccountRequests(AsyncMock(), 0), CONFIG, publisher)
+        handler = BotHandler(telegram, CONFIG, publisher)
         try:
             with self.assertLogs("gerasibot.bot", level="WARNING"):
                 await handler.handle(callback(123))
@@ -422,19 +419,19 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
         telegram.call.side_effect = call
         with (
             patch("gerasibot.bot.Telegram", return_value=telegram),
-            patch("gerasibot.bot.inspect_desktop_account", new_callable=AsyncMock) as inspect,
+            patch("gerasibot.bot.FoxfordAPI") as api,
         ):
             with self.assertRaises(UserError) as error:
                 await run_bot(replace(CONFIG, token="123:test"))
             self.assertEqual(error.exception.code, "FAMILY_CHAT")
-            inspect.assert_not_awaited()
+            api.return_value.schedule.assert_not_called()
         self.assertNotIn("getUpdates", [call.args[0] for call in telegram.call.call_args_list])
 
     async def test_manual_reading_error_is_only_shown_to_its_initiator(self):
         publisher = self.make_publisher(
             inspect=AsyncMock(side_effect=UserError("TEST", "Не удалось подтвердить дату."))
         )
-        handler = BotHandler(self.telegram, AccountRequests(AsyncMock(), 0), CONFIG, publisher)
+        handler = BotHandler(self.telegram, CONFIG, publisher)
         try:
             with self.assertLogs(level="WARNING"):
                 await handler.handle(callback(456))

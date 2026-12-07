@@ -5,8 +5,9 @@ import re
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from gerasibot.config import DASHBOARD_URL, Config, UserError
 from gerasibot.desktop import (
@@ -204,7 +205,9 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.code, "DESKTOP_OPEN")
         spawn.assert_awaited_once()
 
-    async def test_bot_selects_desktop_backend_without_cli_browser(self):
+    async def test_bot_reads_schedule_from_api_without_codex_chat(self):
+        from test_schedule import SCHEDULE
+
         from gerasibot.bot import run_bot
 
         telegram = AsyncMock()
@@ -230,7 +233,7 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
                         "update_id": 1,
                         "callback_query": {
                             "id": "click",
-                            "data": "foxford_account",
+                            "data": "foxford_schedule",
                             "from": {"id": 123},
                             "message": {"chat": {"id": 123, "type": "private"}},
                         },
@@ -238,20 +241,29 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
                 ]
             if method == "sendMessage":
                 replies.append(params)
-                sent.set()
+                if params["chat_id"] == -100123456:
+                    sent.set()
+                return {"message_id": 10}
             return True
 
         telegram.call.side_effect = call
         with (
             patch("gerasibot.bot.Telegram", return_value=telegram),
             patch("gerasibot.bot.run_daily_scheduler", new_callable=AsyncMock),
-            patch("gerasibot.bot.assert_codex_login", new_callable=AsyncMock) as cli_login,
-            patch("gerasibot.bot.inspect_account", new_callable=AsyncMock) as cli_inspect,
             patch(
-                "gerasibot.bot.inspect_desktop_account",
-                new_callable=AsyncMock,
-                return_value={key: RESULT[key] for key in ("status", "name", "grade", "email")},
-            ) as desktop_inspect,
+                "gerasibot.bot.PhotoRequests",
+                return_value=Mock(start=AsyncMock(), aclose=AsyncMock(), handle=AsyncMock()),
+            ),
+            patch(
+                "gerasibot.bot.FoxfordAPI",
+                return_value=Mock(schedule=AsyncMock(return_value=SCHEDULE)),
+            ) as api_factory,
+            patch(
+                "gerasibot.schedule_delivery.local_now",
+                return_value=datetime.fromisoformat("2026-12-04T09:00:00+03:00"),
+            ),
+            patch("gerasibot.schedule_delivery.DayScheduleStore", return_value=Mock()),
+            patch("gerasibot.desktop.queue_message", new_callable=AsyncMock) as queue,
         ):
             with self.assertRaises(asyncio.CancelledError):
                 await run_bot(
@@ -260,10 +272,11 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
                         token="123:test",
                         admin_ids=frozenset({123}),
                         family_chat_id=-100123456,
+                        desktop_thread_id="",
                     )
                 )
-            cli_login.assert_not_awaited()
-            cli_inspect.assert_not_awaited()
-            desktop_inspect.assert_awaited_once()
-            self.assertEqual(replies[0]["chat_id"], 123)
-            self.assertIn(RESULT["name"], replies[0]["text"])
+            queue.assert_not_awaited()
+            api_factory.return_value.schedule.assert_awaited_once()
+            family = [reply for reply in replies if reply["chat_id"] == -100123456]
+            self.assertEqual(len(family), 1)
+            self.assertIn("11:00 · Математика", family[0]["text"])

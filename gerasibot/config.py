@@ -11,7 +11,6 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
 DASHBOARD_URL = "https://foxford.ru/elementary/dashboard"
-BUTTON_TEXT = "Посмотреть аккаунт Фоксфорд"
 SCHEDULE_BUTTON_TEXT = "Отправить расписание на сегодня в семейный чат"
 
 
@@ -58,6 +57,9 @@ class Config:
     child_name: str = "Ирэна"
     schedule_error_user_id: int = 189815350
     progress_timeout: int = 900
+    api_timeout: int = 30
+    photo_timeout: int = 300
+    photo_user_ids: frozenset[int] = frozenset({5911631138})
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Config":
@@ -71,16 +73,21 @@ class Config:
                 for value in (env.get("ADMIN_USER_IDS") or "").split(",")
                 if value.strip()
             )
+            photo_user_ids = frozenset(
+                int(value.strip())
+                for value in env.get("PHOTO_REVIEW_USER_IDS", "5911631138").split(",")
+                if value.strip()
+            )
             family_chat_id = int(env.get("FAMILY_CHAT_ID") or 0)
             schedule_error_user_id = int(env.get("SCHEDULE_ERROR_USER_ID") or 189815350)
-            if any(value <= 0 for value in admin_ids):
+            if any(value <= 0 for value in admin_ids | photo_user_ids):
                 raise ValueError
             if schedule_error_user_id <= 0:
                 raise ValueError
         except ValueError:
             raise UserError(
                 "CONFIG",
-                "ADMIN_USER_IDS и SCHEDULE_ERROR_USER_ID: положительные ID; FAMILY_CHAT_ID: целое число.",
+                "ADMIN_USER_IDS, PHOTO_REVIEW_USER_IDS и SCHEDULE_ERROR_USER_ID: положительные ID; FAMILY_CHAT_ID: целое число.",
             ) from None
         timezone = env.get("SCHEDULE_TIMEZONE") or "Europe/Moscow"
         try:
@@ -141,6 +148,9 @@ class Config:
             child_name=env.get("CHILD_NAME") or "Ирэна",
             schedule_error_user_id=schedule_error_user_id,
             progress_timeout=_seconds(env, "CODEX_PROGRESS_TIMEOUT_SECONDS", 900),
+            api_timeout=_seconds(env, "FOXFORD_API_TIMEOUT_SECONDS", 30),
+            photo_timeout=_seconds(env, "PHOTO_REVIEW_TIMEOUT_SECONDS", 300),
+            photo_user_ids=photo_user_ids,
         )
 
     def require_family_settings(self) -> None:

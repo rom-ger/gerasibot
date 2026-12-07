@@ -11,6 +11,7 @@ from test_schedule import CONFIG, DAY, SCHEDULE
 from gerasibot.config import UserError
 from gerasibot.day_schedule import DayScheduleStore, classwork_due, report_lessons, require_weekday
 from gerasibot.progress import format_progress, performance_percent, validate_progress
+from gerasibot.schedule import format_schedule
 
 
 def task(number, status, title=""):
@@ -67,7 +68,7 @@ class ProgressTests(unittest.TestCase):
             [
                 "📝 Задания на уроках · 04.12.2026\nИрэна\nУспеваемость: 75%\n\n"
                 "📘 Математика\nУспеваемость: 75%\nОтветы на 4 из 4\n"
-                "🟢 №3, 4 — без ошибок\n🟠 №1, 2 — с ошибками"
+                "🟢 Без ошибок: 2\n🟠 С ошибками: 2"
             ],
         )
 
@@ -76,9 +77,10 @@ class ProgressTests(unittest.TestCase):
         self.assertIn("Успеваемость: 10%", text)
         self.assertIn("Обязательные: ответы на 3 из 3 · 17%", text)
         self.assertIn("Дополнительные: ответы на 0 из 2 · 0%", text)
-        self.assertIn("🔴 №1, 2 — неверно", text)
-        self.assertIn("🟠 №3 — частично верно", text)
-        self.assertIn("⚪ №4, 5 — без ответа", text)
+        self.assertIn("🔴 Неверно: 2", text)
+        self.assertIn("🟠 Частично верно: 1", text)
+        self.assertIn("⚪ Без ответа: 2", text)
+        self.assertNotIn("№", text)
         self.assertNotIn("МСК", text)
 
     def test_unknown_color_and_mismatched_counters_are_rejected(self):
@@ -122,7 +124,7 @@ class ProgressTests(unittest.TestCase):
         text = format_progress(self.checked(data), CONFIG)[0]
         self.assertIn("Ответы на 3 из 4", text)
         self.assertIn("Успеваемость: 63%", text)
-        self.assertIn("⚪ №1 — без ответа", text)
+        self.assertIn("⚪ Без ответа: 1", text)
 
     def test_different_lessons_of_one_subject_are_not_merged(self):
         data = progress_value()
@@ -153,9 +155,7 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(performance_percent([task(1, "mistakes")]), 50)
         self.assertEqual(performance_percent([task(1, "incorrect"), task(2, "pending")]), 0)
         self.assertEqual(
-            performance_percent(
-                [task(1, "mistakes"), task(2, "incorrect"), task(3, "pending")]
-            ),
+            performance_percent([task(1, "mistakes"), task(2, "incorrect"), task(3, "pending")]),
             17,
         )
         self.assertIsNone(performance_percent([]))
@@ -180,6 +180,28 @@ class ProgressTests(unittest.TestCase):
 
 
 class DayScheduleTests(unittest.TestCase):
+    def test_cached_trainers_are_excluded_from_both_reports_schedule_and_daily_deadline(self):
+        for name in ("Тренажеры", "Тренажёры", "  ТРЕНАЖЕРЫ  "):
+            schedule = {
+                **SCHEDULE,
+                "lessons": SCHEDULE["lessons"]
+                + [
+                    {"subject": name, "start": "18:00", "cancelled": False},
+                ],
+            }
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                store = DayScheduleStore(CONFIG, Path(temp))
+                store.save(schedule)
+                cached = store.load(DAY)
+                self.assertEqual(cached["lessons"], SCHEDULE["lessons"])
+                self.assertEqual(classwork_due(CONFIG, schedule).strftime("%H:%M"), "11:45")
+                moment = datetime(2026, 12, 4, 19, tzinfo=ZoneInfo(CONFIG.timezone))
+                for manual in (True, False):
+                    self.assertEqual(
+                        report_lessons(CONFIG, schedule, moment, manual=manual), SCHEDULE["lessons"]
+                    )
+                self.assertNotIn("18:00", format_schedule(schedule, CONFIG))
+
     def test_saved_timetable_survives_new_store_instance_and_keeps_date(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)

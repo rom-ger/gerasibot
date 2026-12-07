@@ -1,0 +1,569 @@
+import asyncio
+import copy
+import json
+import tempfile
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+from zoneinfo import ZoneInfo
+
+import httpx
+from test_cookie_bridge import cookie, snapshot
+
+from gerasibot.config import Config, UserError
+from gerasibot.cookie_bridge import FoxfordCookieStore
+from gerasibot.day_schedule import DayScheduleStore, classwork_due
+from gerasibot.foxford_api import (
+    FoxfordAPI,
+    classwork_counts,
+    homework_tasks,
+    parse_calendar,
+    webinar_lesson_url,
+)
+from gerasibot.progress import format_progress, validate_progress
+from gerasibot.progress_delivery import ProgressPublisher
+from gerasibot.schedule import format_schedule
+from gerasibot.schedule_delivery import SchedulePublisher
+
+DAY = date(2026, 12, 7)
+CONFIG = Config.from_env(
+    {
+        "ADMIN_USER_IDS": "123,456",
+        "FAMILY_CHAT_ID": "-100123456",
+        "CODEX_DESKTOP_THREAD_ID": "",  # An API bot does not need a Codex account or chat.
+    }
+)
+FIXTURES = Path(__file__).parent / "fixtures/foxford"
+
+
+def fixture(name):
+    return json.loads((FIXTURES / f"{name}.json").read_text())
+
+
+def colored_classwork():
+    return {
+        "classwork": {
+            "tasks_count": 6,
+            "solved_tasks_count": 2,
+            "partially_tasks_count": 1,
+            "failed_tasks_count": 2,
+        }
+    }
+
+
+def webinar_page(back_url="/courses/18585/lessons/590656"):
+    return (
+        '<script type="application/json" class="js-react-on-rails-component" '
+        'data-component-name="BaseApp">'
+        + json.dumps({"backUrl": back_url, "webinarMode": "live"})
+        + "</script>"
+    )
+
+
+class FoxfordPayloadTests(unittest.TestCase):
+    def test_webinar_reads_only_explicit_component_json_and_rejects_foreign_or_ambiguous_links(
+        self,
+    ):
+        self.assertEqual(
+            webinar_lesson_url(webinar_page().encode()), "/courses/18585/lessons/590656"
+        )
+        for html in [
+            webinar_page("https://evil.test/courses/1/lessons/2"),
+            '<a href="/courses/1/lessons/2">Unrelated link</a>',
+            '<script>window.backUrl="/courses/1/lessons/2";</script>',
+            webinar_page() + webinar_page("/courses/1/lessons/2"),
+            webinar_page().replace('data-component-name="BaseApp"', 'data-component-name="Other"'),
+        ]:
+            with self.subTest(html=html), self.assertRaises(UserError):
+                webinar_lesson_url(html.encode())
+
+    def test_calendar_har_excludes_trainers_and_uses_last_school_lesson_for_deadline(self):
+        result = parse_calendar(fixture("calendar"), CONFIG, DAY)
+        rows = result["lessons"]
+        self.assertEqual(len(rows), 4)
+        self.assertEqual([row["start"] for row in rows], ["07:00", "10:00", "12:00", "13:00"])
+        self.assertNotIn("Тренажеры", [row["subject"] for row in rows])
+        self.assertTrue(all("user_id=123" in row["detail_path"] for row in rows))
+        self.assertEqual(classwork_due(CONFIG, result).strftime("%H:%M"), "13:45")
+        self.assertNotIn("МСК", format_schedule(result, CONFIG))
+
+    def test_calendar_excludes_hidden_extra_and_personal_events(self):
+        raw = fixture("calendar")
+        raw["settings"]["hidden_disciplines"].append(65)
+        result = parse_calendar(raw, CONFIG, DAY)
+        self.assertEqual(len(result["lessons"]), 3)
+        self.assertNotIn("Окружающий мир", [row["subject"] for row in result["lessons"]])
+        self.assertNotIn("Личное событие", format_schedule(result, CONFIG))
+        self.assertNotIn("Клуб", format_schedule(result, CONFIG))
+
+    def test_dates_are_converted_before_filtering_and_unavailable_is_not_cancelled(self):
+        raw = fixture("calendar")
+        row = raw["items"][0]
+        raw["items"] = [row]
+        row["starts_at"] = "2026-12-06T22:30:00Z"
+        row["webinar_status"] = "video_not_available"
+        result = parse_calendar(raw, CONFIG, DAY)
+        self.assertEqual(result["lessons"][0]["start"], "01:30")
+        self.assertFalse(result["lessons"][0]["cancelled"])
+        row["cancelled"] = True
+        self.assertTrue(parse_calendar(raw, CONFIG, DAY)["lessons"][0]["cancelled"])
+        row["starts_at"] = "2026-12-07T01:30:00"
+        with self.assertRaises(UserError):
+            parse_calendar(raw, CONFIG, DAY)
+
+    def test_unsafe_links_incomplete_filters_and_unknown_types_fail_closed(self):
+        for change in [
+            {"detail_info_url": "https://evil.test/api/lesson"},
+            {
+                "detail_info_url": "/api/user/calendar/items/course_lessons/1?user_id=123&token=secret"
+            },
+            {"url": "https://evil.test/courses/1/lessons/1"},
+            {"type": "UnknownSchoolLesson"},
+        ]:
+            raw = fixture("calendar")
+            raw["items"][0].update(change)
+            with self.subTest(change=change), self.assertRaises(UserError):
+                parse_calendar(raw, CONFIG, DAY)
+        raw["settings"].pop("hidden_disciplines")
+        with self.assertRaises(UserError):
+            parse_calendar(raw, CONFIG, DAY)
+
+    def test_classwork_counts_include_pending_and_empty_actual_har(self):
+        self.assertEqual(
+            classwork_counts(colored_classwork()),
+            {
+                "excellent": 2,
+                "mistakes": 1,
+                "incorrect": 2,
+                "pending": 1,
+            },
+        )
+        self.assertEqual(sum(classwork_counts(fixture("classwork_empty")).values()), 0)
+        for change in [
+            {"tasks_count": 4},
+            {"solved_tasks_count": -1},
+            {"failed_tasks_count": True},
+        ]:
+            raw = colored_classwork()
+            raw["classwork"].update(change)
+            with self.subTest(change=change), self.assertRaises(UserError):
+                classwork_counts(raw)
+        with self.assertRaises(UserError):
+            classwork_counts({})
+
+    def test_homework_har_uses_required_flag_and_status_for_each_task(self):
+        required, extra = homework_tasks(fixture("homework"))
+        self.assertEqual(
+            [row["status"] for row in required], ["incorrect", "incorrect", "mistakes"]
+        )
+        self.assertEqual([row["status"] for row in extra], ["excellent", "excellent"])
+        raw = fixture("homework")
+        for status in [None, "new", "pending", "unanswered", "not_started"]:
+            raw[0]["status"] = status
+            self.assertEqual(homework_tasks(raw)[0][0]["status"], "pending")
+
+    def test_unknown_status_missing_status_and_duplicate_tasks_are_errors(self):
+        for change in [{"status": "under_review"}, {"status": []}, {"task_required": None}]:
+            raw = fixture("homework")
+            raw[0].update(change)
+            with self.subTest(change=change), self.assertRaises(UserError):
+                homework_tasks(raw)
+        raw = fixture("homework")
+        raw[0].pop("status")
+        with self.assertRaises(UserError):
+            homework_tasks(raw)
+        raw = fixture("homework")
+        raw[-1]["number"] = raw[0]["number"]
+        with self.assertRaises(UserError):
+            homework_tasks(raw)
+
+
+class FoxfordClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_group_link_is_resolved_and_homework_uses_actual_lesson_id(self):
+        raw = fixture("calendar")
+        raw["items"][1]["url"] = "/groups/1339404"
+
+        def responder(request):
+            if request.url.path == "/api/calendar":
+                return httpx.Response(200, json=raw)
+            if request.url.path == "/groups/1339404":
+                return httpx.Response(
+                    200, text=webinar_page(), headers={"Content-Type": "text/html"}
+                )
+            self.assertEqual(request.url.path, "/api/lessons/590656/tasks")
+            return httpx.Response(200, json=fixture("homework"))
+
+        async with self.client(responder) as client:
+            api = self.api(client)
+            schedule = await api.schedule(DAY)
+            lesson = next(row for row in schedule["lessons"] if row["subject"] == "Окружающий мир")
+            self.assertEqual(lesson["lesson_id"], 590656)
+            self.assertIn("/course_lessons/1339404?", lesson["detail_path"])
+            result = await api.progress(DAY, "homework", [lesson])
+            self.assertEqual(len(result["lessons"]), 1)
+        self.assertEqual(
+            [request.url.path for request in self.requests],
+            [
+                "/api/calendar",
+                "/groups/1339404",
+                "/api/lessons/590656/tasks",
+            ],
+        )
+
+    async def test_live_groups_of_hidden_or_other_day_lessons_are_not_requested(self):
+        raw = fixture("calendar")
+        raw["items"][1]["url"] = "/groups/1339404"
+        raw["settings"]["hidden_disciplines"].append(65)
+        async with self.client(lambda request: httpx.Response(200, json=raw)) as client:
+            result = await self.api(client).schedule(DAY)
+            self.assertNotIn("Окружающий мир", [row["subject"] for row in result["lessons"]])
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_mismatched_group_and_detail_link_do_not_trigger_page_requests(self):
+        raw = fixture("calendar")
+        raw["items"][1]["url"] = "/groups/99999"
+        async with self.client(lambda request: httpx.Response(200, json=raw)) as client:
+            with self.assertRaises(UserError):
+                await self.api(client).schedule(DAY)
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_browser_era_cache_is_upgraded_before_api_report_without_republishing_schedule(
+        self,
+    ):
+        current = parse_calendar(fixture("calendar"), CONFIG, DAY)
+        old = copy.deepcopy(current)
+        old["source"] = "computer_use"
+        old["lessons"] = [
+            {key: value for key, value in row.items() if key in {"subject", "start", "cancelled"}}
+            for row in old["lessons"][:2]
+        ]
+        store = DayScheduleStore(CONFIG, Path(self.temp.name) / "schedules")
+        store.save(old)
+        self.assertEqual(classwork_due(CONFIG, store.load(DAY)).strftime("%H:%M"), "10:45")
+        telegram = AsyncMock()
+        async with self.client(
+            lambda request: httpx.Response(200, json=fixture("calendar"))
+        ) as client:
+            schedules = SchedulePublisher(
+                telegram,
+                CONFIG,
+                self.api(client).schedule,
+                asyncio.Lock(),
+                clock=lambda: datetime(2026, 12, 7, 13, tzinfo=ZoneInfo(CONFIG.timezone)),
+                store=store,
+                cache_source="api",
+            )
+            try:
+                result = await schedules.get_schedule()
+                self.assertEqual(result["source"], "api")
+                self.assertEqual(len(result["lessons"]), 4)
+                self.assertEqual(store.load(DAY)["source"], "api")
+                telegram.call.assert_not_awaited()
+                self.assertEqual(classwork_due(CONFIG, result).strftime("%H:%M"), "13:45")
+                await schedules.get_schedule()
+                self.assertEqual(len(self.requests), 1)
+            finally:
+                await schedules.aclose()
+
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = FoxfordCookieStore(Path(self.temp.name) / "cookies")
+        self.store.save(snapshot([cookie(), cookie("_csrf_token", "csrf-test")]))
+        self.requests = []
+
+    def client(self, responder):
+        async def route(request):
+            self.requests.append(request)
+            self.assertEqual(request.url.host, "foxford.ru")
+            self.assertEqual(request.method, "GET")
+            self.assertIn("_fox_session=", request.headers["Cookie"])
+            self.assertNotIn("Authorization", request.headers)
+            return responder(request)
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(route))
+
+    def api(self, client):
+        return FoxfordAPI(CONFIG, client, store=self.store, cookie_wait=0)
+
+    async def test_schedule_requests_only_target_date_with_current_session(self):
+        async with self.client(
+            lambda request: httpx.Response(200, json=fixture("calendar"))
+        ) as client:
+            result = await self.api(client).schedule(DAY)
+        request = self.requests[0]
+        self.assertEqual(
+            dict(request.url.params), {"date_from": DAY.isoformat(), "date_to": DAY.isoformat()}
+        )
+        self.assertEqual(request.headers["User-Agent"], "Yandex test agent")
+        self.assertEqual(request.headers["X-Csrf-Token"], "csrf-test")
+        self.assertNotIn("If-None-Match", request.headers)
+        self.assertEqual(result["source"], "api")
+
+    async def test_classwork_report_uses_counters_without_fetching_task_solutions(self):
+        lessons = parse_calendar(fixture("calendar"), CONFIG, DAY)["lessons"][-2:]
+        # Distinct real lessons can still share a subject and time; keep their IDs separate.
+        for lesson in lessons:
+            lesson.update(subject="Математика", start="11:00")
+        async with self.client(
+            lambda request: httpx.Response(200, json=colored_classwork())
+        ) as client:
+            value = await self.api(client).progress(DAY, "classwork", lessons)
+        self.assertEqual(len(self.requests), 2)
+        self.assertTrue(all("/api/user/calendar/items/" in str(req.url) for req in self.requests))
+        text = format_progress(value, CONFIG)[0]
+        self.assertIn("Ответы на 5 из 6", text)
+        self.assertIn("🟢 Без ошибок: 2", text)
+        self.assertIn("🟠 С ошибками: 1", text)
+        self.assertIn("🔴 Неверно: 2", text)
+        self.assertIn("⚪ Без ответа: 1", text)
+        self.assertIn("Успеваемость: 42%", text)
+        self.assertNotIn("№", text)
+        for lesson in lessons:
+            self.assertIn(lesson["topic"], text)
+        broken = copy.deepcopy(value)
+        broken["lessons"][0]["lesson_id"] = 99999
+        with self.assertRaises(UserError):
+            validate_progress(broken, value["request_id"], CONFIG, DAY, "classwork", lessons)
+
+    async def test_homework_report_keeps_our_score_formula_and_sections(self):
+        lesson = parse_calendar(fixture("calendar"), CONFIG, DAY)["lessons"][1]
+        async with self.client(
+            lambda request: httpx.Response(200, json=fixture("homework"))
+        ) as client:
+            value = await self.api(client).progress(DAY, "homework", [lesson])
+        self.assertEqual(self.requests[0].url.path, f"/api/lessons/{lesson['lesson_id']}/tasks")
+        text = format_progress(value, CONFIG)[0]
+        self.assertIn("Успеваемость: 50%", text)
+        self.assertIn("Обязательные: ответы на 3 из 3 · 17%", text)
+        self.assertIn("Дополнительные: ответы на 2 из 2 · 100%", text)
+
+    async def test_empty_classwork_and_homework_are_successful_verified_results(self):
+        lessons = parse_calendar(fixture("calendar"), CONFIG, DAY)["lessons"][:1]
+        for kind, raw in [("classwork", fixture("classwork_empty")), ("homework", [])]:
+            async with self.client(
+                lambda request, raw=raw: httpx.Response(200, json=raw)
+            ) as client:
+                result = await self.api(client).progress(DAY, kind, lessons)
+            self.assertNotIn("Успеваемость", format_progress(result, CONFIG)[0])
+
+    async def test_unavailable_homework_is_not_a_wrong_answer_and_does_not_lower_score(self):
+        lessons = parse_calendar(fixture("calendar"), CONFIG, DAY)["lessons"][1:2]
+        tasks = fixture("homework")
+        for task in tasks:
+            task["status"] = "unavailable"
+        async with self.client(lambda request: httpx.Response(200, json=tasks)) as client:
+            result = await self.api(client).progress(DAY, "homework", lessons)
+        text = format_progress(result, CONFIG)[0]
+        self.assertIn("🔒 Пока недоступно: 3", text)
+        self.assertIn("🔒 Пока недоступно: 2", text)
+        self.assertNotIn("Успеваемость", text)
+        self.assertNotIn("Без ответа", text)
+        self.assertNotIn("None%", text)
+        tasks[0]["status"] = "solved"
+        async with self.client(lambda request: httpx.Response(200, json=tasks)) as client:
+            result = await self.api(client).progress(DAY, "homework", lessons)
+        self.assertIn("Успеваемость: 100%", format_progress(result, CONFIG)[0])
+
+    async def test_actual_homework_changes_from_locked_to_five_unstarted_required_tasks(self):
+        lessons = parse_calendar(fixture("calendar"), CONFIG, DAY)["lessons"][1:2]
+        available = fixture("homework_not_started")
+        locked = [{**task, "status": "unavailable"} for task in available]
+        responses = iter([locked, available])
+        async with self.client(lambda request: httpx.Response(200, json=next(responses))) as client:
+            api = self.api(client)
+            before = format_progress(await api.progress(DAY, "homework", lessons), CONFIG)[0]
+            after = format_progress(await api.progress(DAY, "homework", lessons), CONFIG)[0]
+        self.assertIn("🔒 Пока недоступно: 5", before)
+        self.assertNotIn("Успеваемость", before)
+        self.assertIn("Обязательные: ответы на 0 из 5 · 0%", after)
+        self.assertIn("⚪ Без ответа: 5", after)
+        self.assertIn("Дополнительные: заданий нет", after)
+        self.assertNotIn("🔒", after)
+
+    async def test_response_cookie_rotation_is_retained_until_browser_session_changes(self):
+        def responder(request):
+            return httpx.Response(
+                200,
+                json=fixture("calendar"),
+                headers={
+                    "Set-Cookie": "_fox_session=api-rotated; Path=/; Secure; HttpOnly",
+                },
+            )
+
+        async with self.client(responder) as client:
+            api = self.api(client)
+            await api.schedule(DAY)
+            await api.schedule(DAY)
+            self.assertIn("_fox_session=api-rotated", self.requests[-1].headers["Cookie"])
+            self.store.save(
+                snapshot([cookie(value="browser-new"), cookie("_csrf_token", "csrf-new")])
+            )
+            await api.schedule(DAY)
+            self.assertIn("_fox_session=browser-new", self.requests[-1].headers["Cookie"])
+            self.assertNotIn("api-rotated", self.requests[-1].headers["Cookie"])
+            self.assertEqual(self.requests[-1].headers["X-Csrf-Token"], "csrf-new")
+
+    async def test_logout_clears_the_api_cookie_jar_and_never_uses_old_session(self):
+        async with self.client(
+            lambda request: httpx.Response(200, json=fixture("calendar"))
+        ) as client:
+            api = self.api(client)
+            await api.schedule(DAY)
+            self.store.save({"version": 1, "user_agent": "Yandex", "cookies": []})
+            with self.assertRaises(UserError) as error:
+                await api.schedule(DAY)
+            self.assertEqual(error.exception.code, "COOKIE_LOGIN")
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_missing_or_stale_cookies_never_make_an_api_request(self):
+        self.store.path.unlink()
+        async with self.client(lambda request: self.fail("No request expected")) as client:
+            with self.assertRaises(UserError) as error:
+                await self.api(client).schedule(DAY)
+            self.assertEqual(error.exception.code, "COOKIE_UNAVAILABLE")
+
+    async def test_initial_request_can_wait_for_first_extension_snapshot(self):
+        original = self.store.load()
+        mocked = Mock(load=Mock(side_effect=[UserError("COOKIE_UNAVAILABLE", "Waiting"), original]))
+        async with self.client(
+            lambda request: httpx.Response(200, json=fixture("calendar"))
+        ) as client:
+            api = FoxfordAPI(CONFIG, client, store=mocked, cookie_wait=1)
+            with patch("gerasibot.foxford_api.asyncio.sleep", new_callable=AsyncMock) as sleep:
+                await api.schedule(DAY)
+            sleep.assert_awaited_once()
+
+    async def test_foreign_urls_and_unexpected_api_endpoints_are_never_requested(self):
+        async with self.client(lambda request: self.fail("No request expected")) as client:
+            for path in [
+                "https://evil.test/api/calendar",
+                "/api/user/delete",
+                "/api/lessons/1/tasks/1",
+            ]:
+                with self.subTest(path=path), self.assertRaises(UserError):
+                    await self.api(client).get_json(path)
+
+    async def test_redirect_is_not_followed_even_if_injected_client_allows_redirects(self):
+        async with self.client(
+            lambda request: httpx.Response(302, headers={"Location": "https://evil.test/?secret=1"})
+        ) as client:
+            client.follow_redirects = True
+            with self.assertRaises(UserError) as error:
+                await self.api(client).schedule(DAY)
+            self.assertEqual(error.exception.code, "FOXFORD_LOGIN")
+            self.assertNotIn("secret", str(error.exception))
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_html_bad_json_http_errors_and_network_errors_do_not_leak_data(self):
+        for response, code in [
+            (httpx.Response(401, text="private-response"), "FOXFORD_LOGIN"),
+            (httpx.Response(403, text="private-response"), "FOXFORD_FORBIDDEN"),
+            (httpx.Response(500, text="private-response"), "FOXFORD_HTTP"),
+            (httpx.Response(200, text="<html>private-response</html>"), "FOXFORD_DATA"),
+            (
+                httpx.Response(
+                    200,
+                    content=b"invalid-json-private-response",
+                    headers={"Content-Type": "application/json"},
+                ),
+                "FOXFORD_DATA",
+            ),
+        ]:
+            async with self.client(lambda request, response=response: response) as client:
+                with self.subTest(code=code), self.assertRaises(UserError) as error:
+                    await self.api(client).schedule(DAY)
+                self.assertEqual(error.exception.code, code)
+                self.assertNotIn("private-response", str(error.exception))
+
+        def fail(request):
+            raise httpx.ConnectError("private-session private-response", request=request)
+
+        async with self.client(fail) as client:
+            with self.assertRaises(UserError) as error:
+                await self.api(client).schedule(DAY)
+            self.assertEqual(error.exception.code, "FOXFORD_NETWORK")
+            self.assertNotIn("private-session", str(error.exception))
+
+    async def test_manual_report_uses_api_ids_and_only_finished_lessons_and_publishes_to_family(
+        self,
+    ):
+        moment = datetime(2026, 12, 7, 13, tzinfo=ZoneInfo(CONFIG.timezone))
+        telegram = AsyncMock()
+
+        def responder(request):
+            return httpx.Response(
+                200,
+                json=fixture("calendar")
+                if request.url.path == "/api/calendar"
+                else colored_classwork(),
+            )
+
+        async with self.client(responder) as client:
+            api = self.api(client)
+            lock = asyncio.Lock()
+            schedules = SchedulePublisher(
+                telegram,
+                CONFIG,
+                api.schedule,
+                lock,
+                clock=lambda: moment,
+                store=DayScheduleStore(CONFIG, Path(self.temp.name) / "schedules"),
+            )
+            progress = ProgressPublisher(
+                telegram,
+                CONFIG,
+                schedules,
+                lock,
+                inspect=lambda _config, day, kind, lessons: api.progress(day, kind, lessons),
+            )
+            try:
+                await progress.request("classwork")
+                telegram.call.assert_awaited_once()
+                _, params = telegram.call.call_args.args
+                self.assertEqual(params["chat_id"], CONFIG.family_chat_id)
+                self.assertEqual(params["text"].count("📘"), 3)
+                self.assertNotIn("Тренажеры", params["text"])
+                self.assertNotIn("Русский язык", params["text"])
+                self.assertEqual(len(self.requests), 4)
+            finally:
+                await progress.aclose()
+                await schedules.aclose()
+
+    async def test_failure_after_one_lesson_never_publishes_partial_report(self):
+        moment = datetime(2026, 12, 7, 13, tzinfo=ZoneInfo(CONFIG.timezone))
+        telegram = AsyncMock()
+
+        def responder(request):
+            if request.url.path == "/api/calendar":
+                return httpx.Response(200, json=fixture("calendar"))
+            if len(self.requests) == 3:
+                return httpx.Response(403)
+            return httpx.Response(200, json=colored_classwork())
+
+        async with self.client(responder) as client:
+            api = self.api(client)
+            lock = asyncio.Lock()
+            schedules = SchedulePublisher(
+                telegram,
+                CONFIG,
+                api.schedule,
+                lock,
+                clock=lambda: moment,
+                store=DayScheduleStore(CONFIG, Path(self.temp.name) / "schedules"),
+            )
+            progress = ProgressPublisher(
+                telegram,
+                CONFIG,
+                schedules,
+                lock,
+                inspect=lambda _config, day, kind, lessons: api.progress(day, kind, lessons),
+            )
+            try:
+                with self.assertRaises(UserError):
+                    await progress.request("classwork")
+                telegram.call.assert_not_awaited()
+            finally:
+                await progress.aclose()
+                await schedules.aclose()

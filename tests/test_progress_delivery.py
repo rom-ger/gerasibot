@@ -17,7 +17,6 @@ from gerasibot.bot import BotHandler
 from gerasibot.config import UserError
 from gerasibot.progress_delivery import ProgressPublisher
 from gerasibot.schedule_delivery import SchedulePublisher, process_progress_once
-from gerasibot.telegram import AccountRequests
 
 NOON = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo(CONFIG.timezone))
 
@@ -114,9 +113,7 @@ class ProgressDeliveryTests(unittest.IsolatedAsyncioTestCase):
         service = self.make_progress(
             inspect=AsyncMock(side_effect=UserError("TEST", "Цвета неразличимы."))
         )
-        handler = BotHandler(
-            self.telegram, AccountRequests(AsyncMock(), 0), CONFIG, self.schedules, service
-        )
+        handler = BotHandler(self.telegram, CONFIG, self.schedules, service)
         try:
             with self.assertLogs(level="WARNING"):
                 await handler.handle(callback(123, action="foxford_homework"))

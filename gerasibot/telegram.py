@@ -1,7 +1,10 @@
 import asyncio
+import os
+import re
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from pathlib import Path
 
 import httpx
 
@@ -33,6 +36,50 @@ class Telegram:
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             # HTTPX errors contain the URL/token. Never expose their message or cause.
             raise UserError("TELEGRAM_NETWORK", "Не удалось связаться с Telegram.") from None
+
+    async def download_photo(self, file_id: str, destination: Path) -> None:
+        limit = 20 * 1024 * 1024
+        info = await self.call("getFile", {"file_id": file_id})
+        path = info.get("file_path") if isinstance(info, dict) else None
+        if (
+            not isinstance(path, str)
+            or not re.fullmatch(r"[A-Za-z0-9_./-]+", path)
+            or path.startswith("/")
+            or any(part in {".", "..", ""} for part in path.split("/"))
+            or type(info.get("file_size", 0)) is not int
+            or not 0 <= info.get("file_size", 0) <= limit
+        ):
+            raise UserError("PHOTO_FILE", "Не удалось получить фотографию размером до 20 МБ.")
+        try:
+            async with self._client.stream(
+                "GET",
+                f"https://api.telegram.org/file/bot{self._token}/{path}",
+                timeout=45,
+                follow_redirects=False,
+            ) as response:
+                response.raise_for_status()
+                fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "wb") as file:
+                    size = 0
+                    async for chunk in response.aiter_bytes():
+                        size += len(chunk)
+                        if size > limit:
+                            raise UserError(
+                                "PHOTO_SIZE", "Фотография слишком большая: максимум 20 МБ."
+                            )
+                        file.write(chunk)
+                with destination.open("rb") as file:
+                    signature = file.read(8)
+                if not (signature.startswith(b"\xff\xd8\xff") or signature == b"\x89PNG\r\n\x1a\n"):
+                    raise UserError("PHOTO_FORMAT", "Отправьте фотографию в формате JPEG или PNG.")
+        except (httpx.HTTPError, OSError):
+            await asyncio.to_thread(destination.unlink, missing_ok=True)
+            raise UserError(
+                "PHOTO_DOWNLOAD", "Не удалось скачать фотографию из Telegram."
+            ) from None
+        except BaseException:
+            await asyncio.to_thread(destination.unlink, missing_ok=True)
+            raise
 
 
 class AccountRequests:
