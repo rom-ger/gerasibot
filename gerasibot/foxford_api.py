@@ -16,7 +16,7 @@ import httpx
 from .config import Config, UserError
 from .cookie_bridge import FoxfordCookieStore
 from .progress import OUTCOMES, validate_progress
-from .schedule import is_ignored_subject, validate_schedule
+from .schedule import MIN_LESSON_START, is_ignored_subject, validate_schedule
 
 ORIGIN = "https://foxford.ru"
 MAX_RESPONSE = 4 * 1024 * 1024
@@ -132,7 +132,7 @@ def parse_calendar(data: object, config: Config, day, *, lesson_urls: dict | Non
             moment = moment.astimezone(ZoneInfo(config.timezone))
         except (KeyError, AttributeError, TypeError, ValueError):
             raise invalid("Не удалось определить дату и время занятия.") from None
-        if moment.date() != day:
+        if moment.date() != day or moment.strftime("%H:%M") < MIN_LESSON_START:
             continue
         discipline = row.get("discipline_id")
         if not integer(discipline, maximum=10**9):

@@ -8,6 +8,7 @@ import httpx
 from .config import SCHEDULE_BUTTON_TEXT, Config, UserError, load_environment
 from .cookie_bridge import cookie_bridge
 from .foxford_api import FoxfordAPI
+from .lesson_reminders import run_lesson_reminder_scheduler
 from .photo_requests import PhotoRequests
 from .progress_delivery import ProgressPublisher
 from .schedule_delivery import (
@@ -228,6 +229,7 @@ async def run_bot(config: Config) -> None:
         await photos.start()
         handler = BotHandler(telegram, config, publisher, progress, photos)
         scheduler = asyncio.create_task(run_daily_scheduler(config, publisher, progress=progress))
+        reminders = asyncio.create_task(run_lesson_reminder_scheduler(config, publisher))
         logger.info(
             "Бот @%s запущен. Управление только для указанных администраторов в личных сообщениях.",
             me["username"],
@@ -237,7 +239,8 @@ async def run_bot(config: Config) -> None:
             "Проверка фото в личных сообщениях: подпись «проверь»; ожидание уточнения — 30 минут."
         )
         logger.info(
-            "Будни, %s: расписание 09:00; задания после последнего урока +45 минут; домашка 17:30.",
+            "Будни, %s: уроки с 08:00; расписание 09:00; напоминания за минуту до урока; "
+            "задания после последнего урока +45 минут; домашка 17:30.",
             config.timezone,
         )
         offset = 0
@@ -270,7 +273,7 @@ async def run_bot(config: Config) -> None:
                     logger.error("Ошибка Telegram: %s. Повторяю подключение.", error.code)
                     await asyncio.sleep(error.retry_after or 3)
         finally:
-            await stop_scheduler(scheduler)
+            await asyncio.gather(stop_scheduler(scheduler), stop_scheduler(reminders))
             await handler.aclose()
 
 

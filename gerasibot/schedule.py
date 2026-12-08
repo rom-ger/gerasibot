@@ -23,6 +23,7 @@ SCHEDULE_KEYS = {
 }
 LESSON_KEYS = {"subject", "start", "cancelled"}
 API_LESSON_KEYS = LESSON_KEYS | {"lesson_id", "detail_path", "topic"}
+MIN_LESSON_START = "08:00"
 
 
 def lesson_identity(lesson: dict) -> tuple:
@@ -39,8 +40,13 @@ def is_ignored_subject(subject: object) -> bool:
 def filter_schedule(value: dict) -> dict:
     return {
         **value,
-        "lessons": [row for row in value["lessons"] if not is_ignored_subject(row["subject"])],
+        "lessons": [row for row in value["lessons"] if not is_ignored_lesson(row)],
     }
+
+
+def is_ignored_lesson(lesson: dict) -> bool:
+    # Validated HH:MM strings sort chronologically in the schedule's local timezone.
+    return lesson["start"] < MIN_LESSON_START or is_ignored_subject(lesson["subject"])
 
 
 def build_schedule_prompt(config: Config, day: date, request_id: str, result_path: Path) -> str:
@@ -155,12 +161,11 @@ def format_schedule(value: dict, config: Config) -> str:
         "Школьная программа",
         "",
     ]
-    for lesson in value["lessons"]:
-        if is_ignored_subject(lesson["subject"]):
-            continue
+    lessons = filter_schedule(value)["lessons"]
+    for lesson in lessons:
         cancelled = " — отменён" if lesson["cancelled"] else ""
         lines.append(f"{lesson['start']} · {lesson['subject']}{cancelled}")
-    if not any(not is_ignored_subject(row["subject"]) for row in value["lessons"]):
+    if not lessons:
         lines.append("Сегодня уроков по школьной программе нет.")
     text = "\n".join(lines)
     if len(text) > 4000:

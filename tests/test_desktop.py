@@ -250,6 +250,7 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("gerasibot.bot.Telegram", return_value=telegram),
             patch("gerasibot.bot.run_daily_scheduler", new_callable=AsyncMock),
+            patch("gerasibot.bot.run_lesson_reminder_scheduler", new_callable=AsyncMock),
             patch(
                 "gerasibot.bot.PhotoRequests",
                 return_value=Mock(start=AsyncMock(), aclose=AsyncMock(), handle=AsyncMock()),

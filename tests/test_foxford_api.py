@@ -81,8 +81,9 @@ class FoxfordPayloadTests(unittest.TestCase):
     def test_calendar_har_excludes_trainers_and_uses_last_school_lesson_for_deadline(self):
         result = parse_calendar(fixture("calendar"), CONFIG, DAY)
         rows = result["lessons"]
-        self.assertEqual(len(rows), 4)
-        self.assertEqual([row["start"] for row in rows], ["07:00", "10:00", "12:00", "13:00"])
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([row["start"] for row in rows], ["10:00", "12:00", "13:00"])
+        self.assertNotIn("Физическая культура", [row["subject"] for row in rows])
         self.assertNotIn("Тренажеры", [row["subject"] for row in rows])
         self.assertTrue(all("user_id=123" in row["detail_path"] for row in rows))
         self.assertEqual(classwork_due(CONFIG, result).strftime("%H:%M"), "13:45")
@@ -92,7 +93,7 @@ class FoxfordPayloadTests(unittest.TestCase):
         raw = fixture("calendar")
         raw["settings"]["hidden_disciplines"].append(65)
         result = parse_calendar(raw, CONFIG, DAY)
-        self.assertEqual(len(result["lessons"]), 3)
+        self.assertEqual(len(result["lessons"]), 2)
         self.assertNotIn("Окружающий мир", [row["subject"] for row in result["lessons"]])
         self.assertNotIn("Личное событие", format_schedule(result, CONFIG))
         self.assertNotIn("Клуб", format_schedule(result, CONFIG))
@@ -104,7 +105,12 @@ class FoxfordPayloadTests(unittest.TestCase):
         row["starts_at"] = "2026-12-06T22:30:00Z"
         row["webinar_status"] = "video_not_available"
         result = parse_calendar(raw, CONFIG, DAY)
-        self.assertEqual(result["lessons"][0]["start"], "01:30")
+        self.assertEqual(result["lessons"], [])
+        row["starts_at"] = "2026-12-07T04:59:00Z"
+        self.assertEqual(parse_calendar(raw, CONFIG, DAY)["lessons"], [])
+        row["starts_at"] = "2026-12-07T05:00:00Z"
+        result = parse_calendar(raw, CONFIG, DAY)
+        self.assertEqual(result["lessons"][0]["start"], "08:00")
         self.assertFalse(result["lessons"][0]["cancelled"])
         row["cancelled"] = True
         self.assertTrue(parse_calendar(raw, CONFIG, DAY)["lessons"][0]["cancelled"])
@@ -122,7 +128,7 @@ class FoxfordPayloadTests(unittest.TestCase):
             {"type": "UnknownSchoolLesson"},
         ]:
             raw = fixture("calendar")
-            raw["items"][0].update(change)
+            raw["items"][1].update(change)
             with self.subTest(change=change), self.assertRaises(UserError):
                 parse_calendar(raw, CONFIG, DAY)
         raw["settings"].pop("hidden_disciplines")
@@ -220,6 +226,14 @@ class FoxfordClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Окружающий мир", [row["subject"] for row in result["lessons"]])
         self.assertEqual(len(self.requests), 1)
 
+    async def test_early_live_lesson_never_requests_its_webinar_page(self):
+        raw = fixture("calendar")
+        raw["items"][0]["url"] = "/groups/1343993"
+        async with self.client(lambda request: httpx.Response(200, json=raw)) as client:
+            result = await self.api(client).schedule(DAY)
+        self.assertNotIn("07:00", [lesson["start"] for lesson in result["lessons"]])
+        self.assertEqual(len(self.requests), 1)
+
     async def test_mismatched_group_and_detail_link_do_not_trigger_page_requests(self):
         raw = fixture("calendar")
         raw["items"][1]["url"] = "/groups/99999"
@@ -236,7 +250,7 @@ class FoxfordClientTests(unittest.IsolatedAsyncioTestCase):
         old["source"] = "computer_use"
         old["lessons"] = [
             {key: value for key, value in row.items() if key in {"subject", "start", "cancelled"}}
-            for row in old["lessons"][:2]
+            for row in old["lessons"][:1]
         ]
         store = DayScheduleStore(CONFIG, Path(self.temp.name) / "schedules")
         store.save(old)
@@ -257,7 +271,7 @@ class FoxfordClientTests(unittest.IsolatedAsyncioTestCase):
             try:
                 result = await schedules.get_schedule()
                 self.assertEqual(result["source"], "api")
-                self.assertEqual(len(result["lessons"]), 4)
+                self.assertEqual(len(result["lessons"]), 3)
                 self.assertEqual(store.load(DAY)["source"], "api")
                 telegram.call.assert_not_awaited()
                 self.assertEqual(classwork_due(CONFIG, result).strftime("%H:%M"), "13:45")
@@ -523,10 +537,11 @@ class FoxfordClientTests(unittest.IsolatedAsyncioTestCase):
                 telegram.call.assert_awaited_once()
                 _, params = telegram.call.call_args.args
                 self.assertEqual(params["chat_id"], CONFIG.family_chat_id)
-                self.assertEqual(params["text"].count("📘"), 3)
+                self.assertEqual(params["text"].count("📘"), 2)
+                self.assertNotIn("Физическая культура", params["text"])
                 self.assertNotIn("Тренажеры", params["text"])
                 self.assertNotIn("Русский язык", params["text"])
-                self.assertEqual(len(self.requests), 4)
+                self.assertEqual(len(self.requests), 3)
             finally:
                 await progress.aclose()
                 await schedules.aclose()

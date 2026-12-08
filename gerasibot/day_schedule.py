@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from .config import ROOT, Config, UserError
 from .desktop import read_result
-from .schedule import filter_schedule, is_ignored_subject, validate_schedule
+from .schedule import filter_schedule, is_ignored_lesson, validate_schedule
 
 
 def require_weekday(moment: datetime) -> None:
@@ -31,7 +31,7 @@ def report_lessons(config: Config, schedule: dict, moment: datetime, *, manual: 
         lesson
         for lesson in schedule["lessons"]
         if not lesson["cancelled"]
-        and not is_ignored_subject(lesson["subject"])
+        and not is_ignored_lesson(lesson)
         and (not manual or lesson_moment(config, day, lesson) + timedelta(minutes=45) <= moment)
     ]
 
@@ -40,7 +40,7 @@ def classwork_due(config: Config, schedule: dict) -> datetime | None:
     lessons = [
         lesson
         for lesson in schedule["lessons"]
-        if not lesson["cancelled"] and not is_ignored_subject(lesson["subject"])
+        if not lesson["cancelled"] and not is_ignored_lesson(lesson)
     ]
     if not lessons:
         return None

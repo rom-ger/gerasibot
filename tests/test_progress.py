@@ -180,6 +180,24 @@ class ProgressTests(unittest.TestCase):
 
 
 class DayScheduleTests(unittest.TestCase):
+    def test_early_cached_lessons_are_excluded_everywhere_but_eight_is_included(self):
+        early = {"subject": "Физкультура", "start": "07:59", "cancelled": False}
+        eight = {"subject": "Чтение", "start": "08:00", "cancelled": False}
+        schedule = {**SCHEDULE, "lessons": [early, eight]}
+        with tempfile.TemporaryDirectory() as temp:
+            store = DayScheduleStore(CONFIG, Path(temp))
+            store.save(schedule)
+            self.assertEqual(store.load(DAY)["lessons"], [eight])
+        for manual in (True, False):
+            moment = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo(CONFIG.timezone))
+            self.assertEqual(report_lessons(CONFIG, schedule, moment, manual=manual), [eight])
+        self.assertNotIn("07:59", format_schedule(schedule, CONFIG))
+        self.assertIn("08:00 · Чтение", format_schedule(schedule, CONFIG))
+        self.assertEqual(classwork_due(CONFIG, schedule).strftime("%H:%M"), "08:45")
+        early_only = {**SCHEDULE, "lessons": [early]}
+        self.assertIsNone(classwork_due(CONFIG, early_only))
+        self.assertIn("уроков по школьной программе нет", format_schedule(early_only, CONFIG))
+
     def test_cached_trainers_are_excluded_from_both_reports_schedule_and_daily_deadline(self):
         for name in ("Тренажеры", "Тренажёры", "  ТРЕНАЖЕРЫ  "):
             schedule = {
