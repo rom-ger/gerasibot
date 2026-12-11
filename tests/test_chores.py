@@ -98,7 +98,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
             message["reply_to_message"] = {"message_id": reply}
         return await self.service.handle({"message": message})
 
-    async def click(self, message_id, action, callback_id, user=CHILD, *, chat=CHAT):
+    async def click(self, message_id, action, callback_id, user=CHILD, *, chat=CHAT, original=None):
         return await self.service.handle(
             {
                 "callback_query": {
@@ -109,6 +109,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
                         "chat": {"id": chat},
                         "message_id": message_id,
                         "from": {"id": BOT},
+                        "reply_to_message": original,
                     },
                 },
             }
@@ -246,6 +247,59 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.sent[notice]["reply_markup"]["inline_keyboard"])
         confirmation = self.publication("photo-result", "11")
         self.assertIn("дело отмечено — утренний уход", self.sent[confirmation]["text"])
+
+    async def test_choice_rechecks_task_that_photo_classifier_did_not_suggest(self):
+        self.inspect.return_value = result(unclear=("room", "table"))
+        await self.message(11, "Дело", user=CHILD, photo="image-a")
+        await self.service.tick()
+        self.service.work.mkdir()
+        await self.service._review_photo(self.service.state.next_photo())
+        await self.service.tick()
+        notice = self.publication("photo", "11")
+        choices = self.sent[notice]["reply_markup"]["inline_keyboard"]
+        self.assertIn("Утренний уход", [row[0]["text"] for row in choices])
+
+        await self.click(notice, "photo:11:care", "pick")
+        await self.service.tick()
+        self.assertIn("проверяю фото для дела «Утренний уход»", self.sent[notice]["text"])
+        self.assertEqual(self.service.state.marks(MONDAY), set())
+        self.restart()
+        self.inspect.return_value = result("care")
+        photo = self.service.state.next_photo()
+        self.assertEqual(photo["file_id"], "image-a")
+        await self.service._review_photo(photo)
+        self.assertEqual(self.inspect.await_args.kwargs, {"target": "care"})
+        await self.service.tick()
+        self.assertEqual(self.service.state.marks(MONDAY), {"care"})
+        self.assertIsNone(self.service.state.photo(11)["file_id"])
+
+    async def test_legacy_question_rechecks_original_photo_without_marking_if_it_fails(self):
+        self.inspect.return_value = result(unclear=("room",))
+        await self.message(11, "Дело", user=CHILD, photo="legacy-image")
+        await self.service.tick()
+        self.service.work.mkdir()
+        await self.service._review_photo(self.service.state.next_photo())
+        # Older waiting records did not retain the Telegram file ID.
+        with self.service.state.db:
+            self.service.state.db.execute("UPDATE photos SET file_id=NULL WHERE id=11")
+        await self.service.tick()
+        notice = self.publication("photo", "11")
+        await self.click(
+            notice,
+            "photo:11:care",
+            "pick",
+            original={
+                "message_id": 11,
+                "chat": {"id": CHAT},
+                "from": {"id": CHILD},
+                "photo": [{"file_id": "legacy-image", "width": 10, "height": 10}],
+            },
+        )
+        self.inspect.return_value = result("table", unclear=("care",))
+        await self.service._review_photo(self.service.state.next_photo())
+        await self.service.tick()
+        self.assertEqual(self.service.state.marks(MONDAY), set())
+        self.assertIn("с собранными волосами", self.sent[notice]["text"])
 
     async def test_uncertain_send_is_not_repeated_and_can_recover_from_its_callback(self):
         async def uncertain(method, params):

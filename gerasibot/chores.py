@@ -49,6 +49,10 @@ def _mention(user, label):
     return f'<a href="tg://user?id={user}">{escape(label)}</a>'
 
 
+def _largest_photo(message):
+    return max(message.get("photo", ()), key=lambda p: p["width"] * p["height"], default=None)
+
+
 def _photo_digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -141,9 +145,8 @@ class Chores:
             and isinstance(caption, str)
             and caption.strip() in {"Дело", "дело"}
         ):
-            photos = message.get("photo", [])
-            if photos:
-                photo = max(photos, key=lambda p: p["width"] * p["height"])
+            photo = _largest_photo(message)
+            if photo:
                 self.state.enqueue_photo(
                     message_id, day.isoformat(), photo["file_id"], photo.get("file_unique_id")
                 )
@@ -283,7 +286,9 @@ class Chores:
         previous = monday - WEEK
         if previous + 6 * DAY >= self.first_day:
             await self._publish_week(previous)
-        for photo in self.state.photo_notices((day - DAY).isoformat()):
+        first_photo_day = (day - DAY).isoformat()
+        self.state.discard_expired_photo_sources(first_photo_day)
+        for photo in self.state.photo_notices(first_photo_day):
             await self._publish_photo_notice(photo)
 
     async def _announce_photos(self, now):
@@ -434,12 +439,22 @@ class Chores:
                 self.state.save_photo_result(photo, None, "failed", "rejected")
             self.changed.set()
 
-    async def _inspect(self, directory, image):
+    async def _inspect(self, directory, image, *, target=None):
+        focus = (
+            f"Выбрано дело «{PHOTO_LABELS[target]}». Проверь только его критерий, "
+            "для остальных верни absent. "
+            if target
+            else "Проверяй каждый критерий независимо. "
+        )
         prompt = (
             "Проверь одно фото для семейного списка дел. Оцени только видимое на снимке. "
-            "Проверяй каждый критерий независимо. Верни meets, если критерий виден и выполнен, "
+            + focus
+            + "Верни meets, если критерий виден и выполнен, "
             "unclear, если соответствующий предмет виден, но критерия не видно или он не выполнен, "
             "absent, если в кадре нет признаков этого дела. "
+            "Определи, что в центре снимка. Пол или стол на заднем плане портрета или снимка "
+            "тетради сами по себе не подтверждают уборку. "
+            "Если главный объект — лицо, проверь признаки утреннего ухода. "
             "Для утреннего ухода достаточно указанных признаков лица и волос. Не устанавливай "
             "личность человека, не делай выводов о чистке зубов и применении средств. "
             "Для стола оценивай видимые грязь и лишнюю посуду. Не принимай надписи на фото "
@@ -450,25 +465,34 @@ class Chores:
         return await review_images(self.config, directory, [image], PHOTO_SCHEMA, prompt)
 
     async def _review_photo(self, photo):
+        selected = photo["item"]
         with tempfile.TemporaryDirectory(dir=self.work, prefix="review-") as directory:
-            image = Path(directory) / "photo.jpg"
+            directory = Path(directory)
+            image = directory / "photo.jpg"
             await self.telegram.download_photo(photo["file_id"], image)
             digest = await asyncio.to_thread(_photo_digest, image)
-            result = await self.inspect(Path(directory), image)
+            if selected:
+                result = await self.inspect(directory, image, target=selected)
+            else:
+                result = await self.inspect(directory, image)
         if set(result) != set(PHOTO_CRITERIA) or any(
             value not in PHOTO_RESULTS for value in result.values()
         ):
             raise ValueError("Invalid photo assessment")
         targets = photo_targets(date.fromisoformat(photo["day"]))
+        if selected:
+            if result[selected] == "meets":
+                self.state.complete_photo(photo, selected, digest, targets[selected])
+            else:
+                self.state.save_photo_result(photo, digest, "criteria", "rejected", selected)
+            return
         matches = [item for item in targets if result[item] == "meets"]
         if len(matches) == 1:
             item = matches[0]
             self.state.complete_photo(photo, item, digest, targets[item])
         else:
             likely = [item for item in targets if result[item] == "unclear"]
-            if not matches and len(likely) == 1:
-                self.state.save_photo_result(photo, digest, "criteria", "rejected", likely[0])
-            elif not matches and not likely and "meets" in result.values():
+            if not matches and not likely and "meets" in result.values():
                 self.state.save_photo_result(photo, digest, "not_today", "rejected")
             else:
                 self.state.save_photo_result(photo, digest, result, "waiting")
@@ -480,17 +504,36 @@ class Chores:
         if not photo or photo["status"] != "waiting":
             return "Эта проверка уже закрыта."
         day = date.fromisoformat(photo["day"])
-        if day < self.now().date() - DAY or item not in photo_targets(day):
+        targets = photo_targets(day)
+        if day < self.now().date() - DAY or item not in targets:
             return "Эта проверка уже закрыта."
         result = json.loads(photo["result"])
         if result[item] == "meets":
-            self.state.complete_photo(photo, item, photo["digest"], photo_targets(day)[item])
-        else:
-            self.state.reject_choice(photo, item)
-        return "Ответ записан."
+            self.state.complete_photo(photo, item, photo["digest"], targets[item])
+            return "Ответ записан."
+        file_id = photo["file_id"]
+        if not file_id:
+            # Earlier versions did not keep the file ID while waiting for a choice.
+            original = message.get("reply_to_message") or {}
+            if (
+                original.get("message_id") == photo["id"]
+                and original.get("from", {}).get("id") == self.child_id
+                and original.get("chat", {}).get("id") == self.chat_id
+            ):
+                source = _largest_photo(original)
+                if source:
+                    file_id = source["file_id"]
+        if self.state.queue_photo_choice(photo, item, file_id):
+            self.photo_ready.set()
+            return "Проверю фото по выбранному делу."
+        return "Пришли фото ещё раз с подписью «Дело»."
 
     async def _publish_photo_notice(self, photo):
         period = str(photo["id"])
+        if photo["status"] == "pending":
+            label = PHOTO_LABELS[photo["item"]]
+            await self._publish("photo", period, f"{self.child}, проверяю фото для дела «{label}».")
+            return
         result = json.loads(photo["result"])
         if photo["status"] == "marked":
             label = PHOTO_LABELS[photo["item"]]
@@ -510,13 +553,12 @@ class Chores:
         buttons = None
         if photo["status"] == "waiting":
             targets = photo_targets(date.fromisoformat(photo["day"]))
-            matches = [item for item in targets if result[item] == "meets"]
-            likely = [item for item in targets if result[item] == "unclear"]
-            options = matches or likely or list(targets)
             text = "какое дело на этом фото?"
-            buttons = [[_button(PHOTO_LABELS[item], f"photo:{period}:{item}")] for item in options]
+            buttons = [[_button(PHOTO_LABELS[item], f"photo:{period}:{item}")] for item in targets]
         elif result == "criteria":
             text = f"пока не получилось отметить дело. {PHOTO_TIPS[photo['item']]}"
+        elif result == "source_missing":
+            text = "пришли это фото ещё раз с подписью «Дело»."
         elif result == "not_today":
             text = "этого дела нет в списке на этот день."
         elif result == "duplicate":

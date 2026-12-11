@@ -168,6 +168,14 @@ class ChoreState:
     def photo(self, message_id):
         return self.db.execute("SELECT * FROM photos WHERE id=?", (message_id,)).fetchone()
 
+    def discard_expired_photo_sources(self, first):
+        with self.db:
+            self.db.execute(
+                """UPDATE photos SET file_id=NULL
+                   WHERE day<? AND status='waiting' AND file_id IS NOT NULL""",
+                (first,),
+            )
+
     def photo_notices(self, first):
         return list(
             self.db.execute(
@@ -180,6 +188,7 @@ class ChoreState:
                WHERE (
                    day>=? AND (
                        photos.status IN ('waiting','rejected') OR
+                       (photos.status='pending' AND photos.item IS NOT NULL AND notice.status='sent') OR
                        (photos.status='done' AND (notice.status='sent' OR started.status IS NOT NULL))
                    )
                ) OR (
@@ -193,9 +202,10 @@ class ChoreState:
     def save_photo_result(self, photo, digest, result, status, item=None):
         with self.db:
             self.db.execute(
-                """UPDATE photos SET status=?, result=?, digest=?, item=?, file_id=NULL
+                """UPDATE photos SET status=?, result=?, digest=?, item=?,
+                   file_id=CASE WHEN ?='waiting' THEN file_id ELSE NULL END
                    WHERE id=? AND status='pending'""",
-                (status, json.dumps(result), digest, item, photo["id"]),
+                (status, json.dumps(result), digest, item, status, photo["id"]),
             )
 
     def complete_photo(self, photo, item, digest, items):
@@ -229,13 +239,16 @@ class ChoreState:
                 (status, json.dumps(result), item, digest, photo["id"]),
             )
 
-    def reject_choice(self, photo, item):
+    def queue_photo_choice(self, photo, item, file_id):
+        status = "pending" if file_id else "rejected"
+        result = None if file_id else json.dumps("source_missing")
         with self.db:
-            self.db.execute(
-                """UPDATE photos SET status='rejected', result='"criteria"', item=?
+            changed = self.db.execute(
+                """UPDATE photos SET status=?, result=?, item=?, file_id=?
                    WHERE id=? AND status='waiting'""",
-                (item, photo["id"]),
-            )
+                (status, result, item, file_id, photo["id"]),
+            ).rowcount
+        return bool(file_id and changed)
 
     def publication(self, kind, period):
         return self.db.execute(
