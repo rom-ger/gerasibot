@@ -123,7 +123,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         message_id = self.publication("list", MONDAY)
         self.assertIn("tg://user?id=321", self.sent[message_id]["text"])
         self.assertIn("Почистить зубы".lower(), self.sent[message_id]["text"].lower())
-        self.assertIn("завязать хвост, нанести эмолент", self.sent[message_id]["text"])
+        self.assertIn("причесаться, нанести эмолент", self.sent[message_id]["text"])
         self.assertFalse(await self.click(message_id, f"mark:{MONDAY}:pray", "other", chat=-123))
         await self.click(message_id, f"mark:{MONDAY}:pray", "prayer")
         await self.click(message_id, f"mark:{MONDAY}:care", "photo-only")
@@ -134,7 +134,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.sent), [message_id])
         self.assertIn("✅ Помолиться", self.sent[message_id]["text"])
         self.assertIn(
-            "⬜ Умыться, почистить зубы и завязать хвост, нанести эмолент 📷",
+            "⬜ Умыться, почистить зубы и причесаться, нанести эмолент 📷",
             self.sent[message_id]["text"],
         )
         self.assertIn("Вынести мусор", self.sent[message_id]["text"])
@@ -148,7 +148,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.restart()
         await self.service.tick()
         today = self.sent[self.publication("list", SUNDAY)]["text"]
-        self.assertIn("Умыться, почистить зубы и завязать хвост", today)
+        self.assertIn("Умыться, почистить зубы и причесаться", today)
         for excluded in (
             "эмолент",
             "Интерактивы",
@@ -299,7 +299,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.service._review_photo(self.service.state.next_photo())
         await self.service.tick()
         self.assertEqual(self.service.state.marks(MONDAY), set())
-        self.assertIn("с собранными волосами", self.sent[notice]["text"])
+        self.assertIn("Волосы можно оставить распущенными.", self.sent[notice]["text"])
 
     async def test_uncertain_send_is_not_repeated_and_can_recover_from_its_callback(self):
         async def uncertain(method, params):
