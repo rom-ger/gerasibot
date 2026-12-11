@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS no_bonus (week TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS photos (
     id INTEGER PRIMARY KEY, day TEXT NOT NULL, file_id TEXT, unique_id TEXT,
-    digest TEXT, status TEXT NOT NULL DEFAULT 'pending', result TEXT, item TEXT
+    digest TEXT, status TEXT NOT NULL DEFAULT 'pending', result TEXT, item TEXT, sender_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS photos_status ON photos (status, id);
 CREATE INDEX IF NOT EXISTS photos_day ON photos (day, status);
@@ -42,6 +42,12 @@ class ChoreState:
             path.chmod(0o600)
             self.db.executescript(SCHEMA)
             with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                if not any(
+                    row["name"] == "sender_id"
+                    for row in self.db.execute("PRAGMA table_info(photos)")
+                ):
+                    self.db.execute("ALTER TABLE photos ADD COLUMN sender_id INTEGER")
                 self.db.execute("INSERT OR IGNORE INTO days(day) VALUES (?)", (today,))
                 # A crash while sending leaves no way to know if Telegram created a message.
                 self.db.execute("UPDATE publications SET status='uncertain' WHERE status='sending'")
@@ -136,26 +142,24 @@ class ChoreState:
     def has_bonus(self, week):
         return not self.db.execute("SELECT 1 FROM no_bonus WHERE week=?", (week,)).fetchone()
 
-    def enqueue_photo(self, message_id, day, file_id, unique_id):
+    def enqueue_photo(self, message_id, day, file_id, unique_id, sender_id):
         with self.db:
             self.db.execute(
-                "INSERT OR IGNORE INTO photos(id, day, file_id, unique_id) VALUES (?, ?, ?, ?)",
-                (message_id, day, file_id, unique_id),
+                """INSERT OR IGNORE INTO photos(id, day, file_id, unique_id, sender_id)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (message_id, day, file_id, unique_id, sender_id),
             )
 
     def photos_to_start(self, now):
-        return [
-            row["id"]
-            for row in self.db.execute(
-                """SELECT photos.id FROM photos LEFT JOIN publications
-                   ON kind='photo-start' AND period=CAST(photos.id AS TEXT)
-                   WHERE photos.status='pending' AND (
-                       publications.status IS NULL OR
-                       (publications.status='retry' AND retry_at<=?)
-                   ) ORDER BY photos.id""",
-                (now,),
-            )
-        ]
+        return self.db.execute(
+            """SELECT photos.id, photos.sender_id FROM photos LEFT JOIN publications
+               ON kind='photo-start' AND period=CAST(photos.id AS TEXT)
+               WHERE photos.status='pending' AND (
+                   publications.status IS NULL OR
+                   (publications.status='retry' AND retry_at<=?)
+               ) ORDER BY photos.id""",
+            (now,),
+        ).fetchall()
 
     def next_photo(self):
         return self.db.execute(

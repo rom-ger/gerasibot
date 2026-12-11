@@ -75,10 +75,12 @@ class Chores:
         self.chat_id = config.family_chat_id
         self.child_id = config.chores_child_id
         self.child = _mention(self.child_id, config.child_name)
-        self.parents = ", ".join(
-            _mention(user, f"родитель {number}" if len(config.admin_ids) > 1 else "родитель")
+        parent_mentions = {
+            user: _mention(user, f"родитель {number}" if len(config.admin_ids) > 1 else "родитель")
             for number, user in enumerate(sorted(config.admin_ids), 1)
-        )
+        }
+        self.parents = ", ".join(parent_mentions.values())
+        self.family_mentions = {self.child_id: self.child, **parent_mentions}
         self.zone = ZoneInfo(config.timezone)
         self.clock = clock or (lambda: datetime.now(self.zone))
         self.inspect = inspect if inspect is not None else self._inspect
@@ -141,14 +143,14 @@ class Chores:
             return False
         caption = message.get("caption") or ""
         if (
-            user == self.child_id
+            user in self.family_mentions
             and isinstance(caption, str)
             and caption.strip() in {"Дело", "дело"}
         ):
             photo = _largest_photo(message)
             if photo:
                 self.state.enqueue_photo(
-                    message_id, day.isoformat(), photo["file_id"], photo.get("file_unique_id")
+                    message_id, day.isoformat(), photo["file_id"], photo.get("file_unique_id"), user
                 )
                 self.changed.set()
                 return True
@@ -171,7 +173,7 @@ class Chores:
         return record is not None and record["message_id"] == message_id
 
     def _callback(self, user, message, action, callback_id):
-        if user != self.child_id and user not in self.config.admin_ids:
+        if user not in self.family_mentions:
             return "Эти кнопки для Ирэны и родителей."
         parts = action.split(":")
         if len(parts) != 3:
@@ -292,12 +294,13 @@ class Chores:
             await self._publish_photo_notice(photo)
 
     async def _announce_photos(self, now):
-        for message_id in self.state.photos_to_start(now):
+        for photo in self.state.photos_to_start(now):
+            sender = self.family_mentions.get(photo["sender_id"], self.child)
             await self._publish(
                 "photo-start",
-                str(message_id),
-                f"{self.child}, фото получено. Начинаю проверку.",
-                reply_to=message_id,
+                str(photo["id"]),
+                f"{sender}, фото получено. Начинаю проверку.",
+                reply_to=photo["id"],
                 once=True,
             )
             self.photo_ready.set()
@@ -517,7 +520,7 @@ class Chores:
             original = message.get("reply_to_message") or {}
             if (
                 original.get("message_id") == photo["id"]
-                and original.get("from", {}).get("id") == self.child_id
+                and original.get("from", {}).get("id") == (photo["sender_id"] or self.child_id)
                 and original.get("chat", {}).get("id") == self.chat_id
             ):
                 source = _largest_photo(original)
@@ -530,9 +533,10 @@ class Chores:
 
     async def _publish_photo_notice(self, photo):
         period = str(photo["id"])
+        sender = self.family_mentions.get(photo["sender_id"], self.child)
         if photo["status"] == "pending":
             label = PHOTO_LABELS[photo["item"]]
-            await self._publish("photo", period, f"{self.child}, проверяю фото для дела «{label}».")
+            await self._publish("photo", period, f"{sender}, проверяю фото для дела «{label}».")
             return
         result = json.loads(photo["result"])
         if photo["status"] == "marked":
@@ -542,7 +546,7 @@ class Chores:
             await self._publish(
                 "photo-result",
                 period,
-                f"{self.child}, дело отмечено — {label.lower()}.",
+                f"{sender}, дело отмечено — {label.lower()}.",
                 reply_to=photo["id"],
                 once=True,
             )
@@ -569,4 +573,4 @@ class Chores:
             text = f"дело «{PHOTO_LABELS[photo['item']].lower()}» уже отмечено."
         else:
             text = f"дело отмечено — {PHOTO_LABELS[photo['item']].lower()}."
-        await self._publish("photo", period, f"{self.child}, {text}", buttons, reply_to=photo["id"])
+        await self._publish("photo", period, f"{sender}, {text}", buttons, reply_to=photo["id"])

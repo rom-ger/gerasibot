@@ -179,8 +179,9 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_selected_group_photos_are_reviewed_and_duplicate_cannot_clear_two(self):
         self.assertFalse(await self.message(11, "другое", user=CHILD, photo="image-a"))
-        self.assertFalse(await self.message(12, "Дело", photo="image-a"))
-        self.assertFalse(await self.message(13, "Дело", user=CHILD, photo="image-a", chat=-123))
+        self.assertFalse(await self.message(12, "Дело", user=999, photo="image-a"))
+        self.assertFalse(await self.message(13, "Дело", photo="image-a", chat=-123))
+        self.assertFalse(await self.message(17, "другое", photo="image-a"))
         self.assertTrue(await self.message(14, "Дело", user=CHILD, photo="image-a"))
         await self.service.tick()
         start = self.publication("photo-start", "14")
@@ -213,7 +214,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.message(14, "Дело", user=CHILD, photo="image-a")
         await self.service.tick()
         self.assertIsNone(self.service.state.next_photo())
-        await self.message(15, "дело", user=CHILD, photo="image-a")
+        self.assertTrue(await self.message(15, "дело", photo="image-a"))
         await self.service.tick()
         await self.service._review_photo(self.service.state.next_photo())
         self.assertEqual(self.service.state.marks(MONDAY), {"table1"})
@@ -250,16 +251,21 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_choice_rechecks_task_that_photo_classifier_did_not_suggest(self):
         self.inspect.return_value = result(unclear=("room", "table"))
-        await self.message(11, "Дело", user=CHILD, photo="image-a")
+        self.assertTrue(await self.message(11, "Дело", photo="image-a"))
+        self.restart()
         await self.service.tick()
+        start = self.publication("photo-start", "11")
+        self.assertIn(f"tg://user?id={PARENT}", self.sent[start]["text"])
+        self.assertEqual(self.sent[start]["reply_parameters"]["message_id"], 11)
         self.service.work.mkdir()
         await self.service._review_photo(self.service.state.next_photo())
         await self.service.tick()
         notice = self.publication("photo", "11")
+        self.assertIn(f"tg://user?id={PARENT}", self.sent[notice]["text"])
         choices = self.sent[notice]["reply_markup"]["inline_keyboard"]
         self.assertIn("Утренний уход", [row[0]["text"] for row in choices])
 
-        await self.click(notice, "photo:11:care", "pick")
+        await self.click(notice, "photo:11:care", "pick", PARENT)
         await self.service.tick()
         self.assertIn("проверяю фото для дела «Утренний уход»", self.sent[notice]["text"])
         self.assertEqual(self.service.state.marks(MONDAY), set())
@@ -271,6 +277,10 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.inspect.await_args.kwargs, {"target": "care"})
         await self.service.tick()
         self.assertEqual(self.service.state.marks(MONDAY), {"care"})
+        confirmation = self.publication("photo-result", "11")
+        self.assertIn(f"tg://user?id={PARENT}", self.sent[confirmation]["text"])
+        self.assertIn("дело отмечено — утренний уход", self.sent[confirmation]["text"])
+        self.assertIn("✅ Умыться", self.sent[self.publication("list", MONDAY)]["text"])
         self.assertIsNone(self.service.state.photo(11)["file_id"])
 
     async def test_legacy_question_rechecks_original_photo_without_marking_if_it_fails(self):
@@ -279,9 +289,11 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.service.tick()
         self.service.work.mkdir()
         await self.service._review_photo(self.service.state.next_photo())
-        # Older waiting records did not retain the Telegram file ID.
+        # Older waiting records had no sender column and did not retain the Telegram file ID.
         with self.service.state.db:
             self.service.state.db.execute("UPDATE photos SET file_id=NULL WHERE id=11")
+            self.service.state.db.execute("ALTER TABLE photos DROP COLUMN sender_id")
+        self.restart()
         await self.service.tick()
         notice = self.publication("photo", "11")
         await self.click(
