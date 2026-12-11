@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 REMIND_CHILD = time(18)
 REMIND_PARENTS = time(20)
 WEEKLY_TOTAL = time(22)
+DAILY_GRADE_REWARD = 40
 WEEK = timedelta(days=7)
 DAY = timedelta(days=1)
 GRADE_LINE = re.compile(r"(Пн|Вт|Ср|Чт|Пт|Сб|Вс)?\s*([+−–-])", re.IGNORECASE)
@@ -155,7 +156,7 @@ class Chores:
                 self.changed.set()
                 return True
         if user in self.config.admin_ids and isinstance(message.get("text"), str):
-            return self._parent_text(message, day)
+            return self._parent_text(user, message, day)
         return False
 
     def _message_matches(self, message, kind, period):
@@ -193,7 +194,9 @@ class Chores:
                 return "Кнопка устарела."
             if not self._message_matches(message, "parents", period):
                 return "Кнопка устарела."
-            self.state.grade([(period, item)], f"callback:{callback_id}")
+            self._record_grades(
+                user, {period: item}, f"callback:{callback_id}", message["message_id"]
+            )
             return f"Итог дня {item} записан."
         if kind != "mark" or day != today or not self._message_matches(message, "list", period):
             return "Открой список на сегодня."
@@ -210,7 +213,16 @@ class Chores:
         self.state.toggle(period, item, f"callback:{callback_id}")
         return "Список обновится."
 
-    def _parent_text(self, message, sent_day):
+    def _record_grades(self, user, grades, event, reply_to):
+        display = {"+": f"+ ({DAILY_GRADE_REWARD} ₽ в итог недели)", "-": "−"}
+        rows = [
+            f"{date.fromisoformat(day):%d.%m} — {display[grades[day]]}" for day in sorted(grades)
+        ]
+        label = "оценка записана" if len(rows) == 1 else "оценки записаны"
+        text = f"✅ {self.family_mentions[user]}, {label}.\n" + "\n".join(rows)
+        self.state.grade(grades, event, text=text, reply_to=reply_to)
+
+    def _parent_text(self, user, message, sent_day):
         text = message["text"].strip()
         reply_id = message.get("reply_to_message", {}).get("message_id")
         record = self.state.by_message(reply_id)
@@ -229,7 +241,7 @@ class Chores:
                 return False
             self.state.assign(day.isoformat(), match[1].strip(), event)
         else:
-            grades = []
+            grades = {}
             for part in re.split(r"[,\n]", text):
                 match = GRADE_LINE.fullmatch(part.strip())
                 if match is None:
@@ -241,13 +253,18 @@ class Chores:
                     return False
                 if not _monday(today) - WEEK <= target <= today:
                     return False
-                grades.append((target.isoformat(), "+" if match[2] == "+" else "-"))
-            self.state.grade(grades, event)
+                grades[target.isoformat()] = "+" if match[2] == "+" else "-"
+            self._record_grades(user, grades, event, message["message_id"])
         self.changed.set()
         return True
 
     async def tick(self):
         now = self.now()
+        for notice in self.state.grade_notices(now.timestamp()):
+            body = json.loads(notice["body"])
+            await self._publish(
+                "grade", notice["period"], body["text"], reply_to=body["reply_to"], once=True
+            )
         await self._announce_photos(now.timestamp())
         day = now.date()
         period = day.isoformat()
@@ -354,6 +371,7 @@ class Chores:
         sunday = monday + 6 * DAY
         grades = self.state.grades(period, sunday.isoformat())
         plus = sum(value == "+" for value in grades.values())
+        reward = plus * DAILY_GRADE_REWARD
         bonus = 200 if self.state.has_bonus(period) else 0
         display = {"+": "+", "-": "−"}
         days = " · ".join(
@@ -362,8 +380,8 @@ class Chores:
         )
         text = (
             f"{self.child}, итог недели <b>{monday:%d.%m}–{sunday:%d.%m}</b>\n\n{days}\n"
-            f"{plus} × 40 ₽ = {plus * 40} ₽\nБонус за поведение — {bonus} ₽\n"
-            f"<b>Всего {plus * 40 + bonus} ₽</b>"
+            f"{plus} × {DAILY_GRADE_REWARD} ₽ = {reward} ₽\nБонус за поведение — {bonus} ₽\n"
+            f"<b>Всего {reward + bonus} ₽</b>"
         )
         if len(grades) != 7:
             text += "\n— означает, что оценку за день ещё не поставили."

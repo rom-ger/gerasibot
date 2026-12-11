@@ -118,14 +118,26 @@ class ChoreState:
             self.db.execute("INSERT OR IGNORE INTO days(day) VALUES (?)", (day,))
             self.db.execute("UPDATE days SET rendered=? WHERE day=?", (revision, day))
 
-    def grade(self, grades, event):
+    def grade(self, grades, event, *, text, reply_to):
         with self.db:
             if self._record(event):
                 self.db.executemany(
                     """INSERT INTO grades VALUES (?, ?)
                        ON CONFLICT(day) DO UPDATE SET grade=excluded.grade""",
-                    grades,
+                    grades.items(),
                 )
+                self.db.execute(
+                    """INSERT INTO publications(kind, period, status, body)
+                       VALUES ('grade', ?, 'retry', ?)""",
+                    (event, json.dumps({"text": text, "reply_to": reply_to}, ensure_ascii=False)),
+                )
+
+    def grade_notices(self, now):
+        return self.db.execute(
+            """SELECT period, body FROM publications
+               WHERE kind='grade' AND status='retry' AND retry_at<=? ORDER BY rowid""",
+            (now,),
+        ).fetchall()
 
     def grades(self, first, last):
         return {

@@ -167,6 +167,10 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.click(parents, f"grade:{SUNDAY}:+", "parent-grade", PARENT)
         self.set_time(SUNDAY, "22:01")
         await self.service.tick()
+        self.assertIsNone(self.service.state.publication("grade", "callback:child-grade"))
+        confirmation = self.sent[self.publication("grade", "callback:parent-grade")]
+        self.assertIn("13.12 — + (40 ₽ в итог недели)", confirmation["text"])
+        self.assertEqual(confirmation["reply_parameters"]["message_id"], parents)
         weekly = self.publication("weekly", MONDAY)
         self.assertIn("Пн + · Вт —", self.sent[weekly]["text"])
         self.assertIn("Всего 80 ₽", self.sent[weekly]["text"])
@@ -176,6 +180,35 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.service.tick()
         self.assertEqual(self.publication("weekly", MONDAY), weekly)
         self.assertIn("Всего 40 ₽", self.sent[weekly]["text"])
+
+    async def test_confirmation_for_text_grades_retries_after_restart_without_duplicates(self):
+        tuesday = "2026-12-08"
+        self.set_time(tuesday, "09:00")
+        self.assertTrue(await self.message(10, "Пн +, Вт -"))
+        self.assertEqual(self.service.state.grades(MONDAY, tuesday), {MONDAY: "+", tuesday: "-"})
+
+        async def rate_limit(method, params):
+            if method == "sendMessage" and "оценки записаны" in params["text"]:
+                raise UserError("TELEGRAM_429", "rate limit", retry_after=60)
+            return await self.telegram_call(method, params)
+
+        self.telegram.call.side_effect = rate_limit
+        with self.assertLogs("gerasibot.chores", level="WARNING"):
+            await self.service.tick()
+        self.set_time(tuesday, "09:01")
+        self.restart()
+        self.telegram.call.side_effect = self.telegram_call
+        await self.service.tick()
+
+        confirmation = self.sent[self.publication("grade", "message:10")]
+        self.assertEqual(confirmation["chat_id"], CHAT)
+        self.assertEqual(confirmation["reply_parameters"]["message_id"], 10)
+        self.assertIn(f"tg://user?id={PARENT}", confirmation["text"])
+        self.assertIn("07.12 — + (40 ₽ в итог недели)\n08.12 — −", confirmation["text"])
+        sent = set(self.sent)
+        await self.message(10, "Пн +, Вт -")
+        await self.service.tick()
+        self.assertEqual(set(self.sent), sent)
 
     async def test_only_selected_group_photos_are_reviewed_and_duplicate_cannot_clear_two(self):
         self.assertFalse(await self.message(11, "другое", user=CHILD, photo="image-a"))
