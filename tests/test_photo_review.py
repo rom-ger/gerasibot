@@ -81,6 +81,25 @@ class PhotoReviewerTests(unittest.IsolatedAsyncioTestCase):
         value = {"status": "needs_clarification", "message": "Пришли условие"}
         self.assertEqual(await self.run_reviewer({**value, "handwriting": None}), value)
 
+    async def test_clarifying_question_includes_score_for_visible_handwriting(self):
+        result = await self.run_reviewer(
+            {
+                "status": "needs_clarification",
+                "message": "Пришли фото оставшихся ответов.",
+                "handwriting": {"score": 8, "feedback": "Написанное читается легко."},
+            }
+        )
+        self.assertEqual(
+            result,
+            {
+                "status": "needs_clarification",
+                "message": (
+                    "Пришли фото оставшихся ответов.\n\n"
+                    "🟢 Почерк — 8/10\nНаписанное читается легко."
+                ),
+            },
+        )
+
     async def test_handwriting_score_is_rendered_separately_with_its_color(self):
         examples = [(0, "🔴"), (4, "🔴"), (5, "🟡"), (7, "🟡"), (8, "🟢"), (10, "🟢")]
         for score, marker in examples:
