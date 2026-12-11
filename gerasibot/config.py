@@ -3,6 +3,7 @@ import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import time
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -60,6 +61,8 @@ class Config:
     api_timeout: int = 30
     photo_timeout: int = 300
     photo_user_ids: frozenset[int] = frozenset({5911631138})
+    chores_child_id: int | None = None
+    chores_morning_time: time = time(8)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Config":
@@ -88,6 +91,28 @@ class Config:
             raise UserError(
                 "CONFIG",
                 "ADMIN_USER_IDS, PHOTO_REVIEW_USER_IDS и SCHEDULE_ERROR_USER_ID: положительные ID; FAMILY_CHAT_ID: целое число.",
+            ) from None
+        try:
+            raw_child_id = (env.get("CHORES_CHILD_ID") or "").strip()
+            chores_child_id = int(raw_child_id) if raw_child_id else None
+            if chores_child_id is not None and (
+                chores_child_id <= 0 or chores_child_id in admin_ids
+            ):
+                raise ValueError
+        except ValueError:
+            raise UserError(
+                "CONFIG", "CHORES_CHILD_ID должен быть положительным ID ребёнка."
+            ) from None
+        try:
+            raw_morning = env.get("CHORES_MORNING_TIME") or "08:00"
+            if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", raw_morning):
+                raise ValueError
+            chores_morning_time = time.fromisoformat(raw_morning)
+            if chores_morning_time >= time(18):
+                raise ValueError
+        except ValueError:
+            raise UserError(
+                "CONFIG", "CHORES_MORNING_TIME: ожидается время до 18:00 в формате ЧЧ:ММ."
             ) from None
         timezone = env.get("SCHEDULE_TIMEZONE") or "Europe/Moscow"
         try:
@@ -151,6 +176,8 @@ class Config:
             api_timeout=_seconds(env, "FOXFORD_API_TIMEOUT_SECONDS", 30),
             photo_timeout=_seconds(env, "PHOTO_REVIEW_TIMEOUT_SECONDS", 300),
             photo_user_ids=photo_user_ids,
+            chores_child_id=chores_child_id,
+            chores_morning_time=chores_morning_time,
         )
 
     def require_family_settings(self) -> None:

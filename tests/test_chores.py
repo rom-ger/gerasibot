@@ -1,0 +1,323 @@
+import asyncio
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+from gerasibot.bot import run_bot
+from gerasibot.chores import Chores
+from gerasibot.config import Config, UserError
+
+CHAT = -100123456
+CHILD = 321
+PARENT = 123
+BOT = 101
+MONDAY = "2026-12-07"
+SUNDAY = "2026-12-13"
+CONFIG = Config.from_env(
+    {"FAMILY_CHAT_ID": str(CHAT), "ADMIN_USER_IDS": str(PARENT), "CHORES_CHILD_ID": str(CHILD)}
+)
+ITEMS = ("verse", "care", "stretch", "room", "table")
+
+
+def result(*matches, unclear=()):
+    return {
+        item: "meets" if item in matches else "unclear" if item in unclear else "absent"
+        for item in ITEMS
+    }
+
+
+class ChoreTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.set_time(MONDAY, "08:00")
+        self.sent = {}
+        self.sequence = 100
+        self.telegram = Mock(
+            call=AsyncMock(side_effect=self.telegram_call),
+            download_photo=AsyncMock(side_effect=self.download),
+        )
+        self.inspect = AsyncMock(return_value=result("table"))
+        self.service = self.open()
+
+    def open(self):
+        return Chores(
+            self.telegram,
+            CONFIG,
+            bot_id=BOT,
+            directory=self.directory,
+            clock=lambda: self.moment,
+            inspect=self.inspect,
+        )
+
+    def set_time(self, day, value):
+        self.moment = datetime.fromisoformat(f"{day}T{value}:00+03:00")
+
+    def restart(self):
+        self.service.close()
+        self.service = self.open()
+
+    async def asyncTearDown(self):
+        self.service.close()
+
+    async def telegram_call(self, method, params):
+        if method == "sendMessage":
+            self.sequence += 1
+            self.sent[self.sequence] = params
+            return {"message_id": self.sequence}
+        if method == "editMessageText":
+            self.sent[params["message_id"]] = params
+        return True
+
+    async def download(self, file_id, path):
+        path.write_bytes(file_id.encode())
+
+    async def message(self, message_id, text, *, user=PARENT, photo=None, reply=None, chat=CHAT):
+        message = {
+            "message_id": message_id,
+            "chat": {"id": chat},
+            "from": {"id": user},
+            "date": int(self.moment.timestamp()),
+        }
+        if photo:
+            message.update(
+                {
+                    "caption": text,
+                    "photo": [
+                        {"file_id": photo, "file_unique_id": photo, "width": 10, "height": 10}
+                    ],
+                }
+            )
+        else:
+            message["text"] = text
+        if reply is not None:
+            message["reply_to_message"] = {"message_id": reply}
+        return await self.service.handle({"message": message})
+
+    async def click(self, message_id, action, callback_id, user=CHILD, *, chat=CHAT):
+        return await self.service.handle(
+            {
+                "callback_query": {
+                    "data": "ch:" + action,
+                    "id": callback_id,
+                    "from": {"id": user},
+                    "message": {
+                        "chat": {"id": chat},
+                        "message_id": message_id,
+                        "from": {"id": BOT},
+                    },
+                },
+            }
+        )
+
+    def publication(self, kind, day):
+        return self.service.state.publication(kind, day)["message_id"]
+
+    async def test_list_marks_and_assignment_survive_restart(self):
+        await self.service.tick()
+        message_id = self.publication("list", MONDAY)
+        self.assertIn("tg://user?id=321", self.sent[message_id]["text"])
+        self.assertIn("Почистить зубы".lower(), self.sent[message_id]["text"].lower())
+        self.assertIn("завязать хвост, нанести эмолент", self.sent[message_id]["text"])
+        self.assertFalse(await self.click(message_id, f"mark:{MONDAY}:pray", "other", chat=-123))
+        await self.click(message_id, f"mark:{MONDAY}:pray", "prayer")
+        await self.click(message_id, f"mark:{MONDAY}:care", "photo-only")
+        self.assertTrue(await self.message(10, "Дело мамы: Вынести мусор", reply=message_id))
+        self.restart()
+        await self.click(message_id, f"mark:{MONDAY}:pray", "prayer")
+        await self.service.tick()
+        self.assertEqual(list(self.sent), [message_id])
+        self.assertIn("✅ Помолиться", self.sent[message_id]["text"])
+        self.assertIn("📷 Умыться", self.sent[message_id]["text"])
+        self.assertIn("Вынести мусор", self.sent[message_id]["text"])
+
+    async def test_weekend_and_catchup_send_only_current_reminder_then_weekly_total(self):
+        await self.service.tick()
+        self.assertTrue(await self.message(7, "Пн +"))
+        self.assertFalse(await self.message(8, "Поведение -", user=CHILD))
+        self.assertTrue(await self.message(9, "Поведение -"))
+        self.set_time(SUNDAY, "20:10")
+        self.restart()
+        await self.service.tick()
+        today = self.sent[self.publication("list", SUNDAY)]["text"]
+        self.assertIn("Умыться, почистить зубы и завязать хвост", today)
+        for excluded in (
+            "эмолент",
+            "Интерактивы",
+            "домашку",
+            "комнате",
+            "душ",
+            "со стола",
+            "шахматами",
+        ):
+            self.assertNotIn(excluded, today)
+        self.assertIsNone(self.service.state.publication("child", SUNDAY))
+        parents = self.publication("parents", SUNDAY)
+        self.assertIn("tg://user?id=123", self.sent[parents]["text"])
+        await self.click(parents, f"grade:{SUNDAY}:+", "child-grade")
+        self.assertNotIn(SUNDAY, self.service.state.grades(MONDAY, SUNDAY))
+        await self.click(parents, f"grade:{SUNDAY}:+", "parent-grade", PARENT)
+        self.set_time(SUNDAY, "22:01")
+        await self.service.tick()
+        weekly = self.publication("weekly", MONDAY)
+        self.assertIn("Пн + · Вт —", self.sent[weekly]["text"])
+        self.assertIn("Всего 80 ₽", self.sent[weekly]["text"])
+        self.set_time("2026-12-14", "00:05")
+        self.restart()
+        await self.message(13, "Вс -", reply=weekly)
+        await self.service.tick()
+        self.assertEqual(self.publication("weekly", MONDAY), weekly)
+        self.assertIn("Всего 40 ₽", self.sent[weekly]["text"])
+
+    async def test_only_selected_group_photos_are_reviewed_and_duplicate_cannot_clear_two(self):
+        self.assertFalse(await self.message(11, "другое", user=CHILD, photo="image-a"))
+        self.assertFalse(await self.message(12, "Дело", photo="image-a"))
+        self.assertFalse(await self.message(13, "Дело", user=CHILD, photo="image-a", chat=-123))
+        self.assertTrue(await self.message(14, "Дело", user=CHILD, photo="image-a"))
+        started = asyncio.Event()
+
+        async def interrupted(*args):
+            started.set()
+            await asyncio.Event().wait()
+
+        self.inspect.side_effect = interrupted
+        worker = asyncio.create_task(self.service._run_photo_queue())
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        self.restart()
+        self.inspect.side_effect = None
+        self.service.work.mkdir(exist_ok=True)
+        await self.service._review_photo(self.service.state.next_photo())
+        self.assertEqual(self.service.state.marks(MONDAY), {"table1"})
+        # Same Telegram delivery, followed by resubmission as a new message.
+        await self.message(14, "Дело", user=CHILD, photo="image-a")
+        self.assertIsNone(self.service.state.next_photo())
+        await self.message(15, "дело", user=CHILD, photo="image-a")
+        await self.service._review_photo(self.service.state.next_photo())
+        self.assertEqual(self.service.state.marks(MONDAY), {"table1"})
+        await self.message(16, "Дело", user=CHILD, photo="image-b")
+        await self.service._review_photo(self.service.state.next_photo())
+        self.assertEqual(self.service.state.marks(MONDAY), {"table1", "table2"})
+
+    async def test_ambiguous_photo_needs_choice_without_marking_other_items(self):
+        self.inspect.return_value = result("care", "stretch")
+        await self.message(11, "Дело", user=CHILD, photo="image-a")
+        self.service.work.mkdir()
+        await self.service._review_photo(self.service.state.next_photo())
+        await self.service.tick()
+        notice = self.publication("photo", "11")
+        self.assertIn("какое дело на этом фото?", self.sent[notice]["text"])
+        self.assertEqual(self.service.state.marks(MONDAY), set())
+        self.restart()
+        await self.click(notice, "photo:11:care", "pick")
+        await self.service.tick()
+        self.assertEqual(self.service.state.marks(MONDAY), {"care"})
+        self.assertIn("утренний уход", self.sent[notice]["text"])
+
+    async def test_uncertain_send_is_not_repeated_and_can_recover_from_its_callback(self):
+        async def uncertain(method, params):
+            result = await self.telegram_call(method, params)
+            if method == "sendMessage":
+                raise UserError("TELEGRAM_NETWORK", "timeout")
+            return result
+
+        self.telegram.call.side_effect = uncertain
+        with self.assertLogs("gerasibot.chores", level="WARNING"):
+            await self.service.tick()
+        self.restart()
+        self.telegram.call.side_effect = self.telegram_call
+        await self.service.tick()
+        self.assertEqual(len(self.sent), 1)
+        message_id = next(iter(self.sent))
+        await self.click(message_id, f"mark:{MONDAY}:pray", "from-existing")
+        await self.service.tick()
+        self.assertEqual(self.publication("list", MONDAY), message_id)
+        self.assertIn("✅ Помолиться", self.sent[message_id]["text"])
+
+    async def test_explicit_rate_limit_retries_but_late_18_hour_reminder_is_skipped(self):
+        self.set_time(MONDAY, "18:01")
+
+        async def rate_limit(method, params):
+            if method == "sendMessage" and "ещё не отмечено" in params["text"]:
+                raise UserError("TELEGRAM_429", "rate limit", retry_after=60)
+            return await self.telegram_call(method, params)
+
+        self.telegram.call.side_effect = rate_limit
+        with self.assertLogs("gerasibot.chores", level="WARNING"):
+            await self.service.tick()
+        self.assertEqual(self.service.state.publication("child", MONDAY)["status"], "retry")
+        self.set_time(MONDAY, "20:04")
+        self.restart()
+        self.telegram.call.side_effect = self.telegram_call
+        await self.service.tick()
+        self.assertIsNone(self.service.state.publication("child", MONDAY)["message_id"])
+        self.assertIsNotNone(self.publication("parents", MONDAY))
+
+    async def test_bot_polls_family_photo_and_publishes_mark_in_the_family_chat(self):
+        marked = asyncio.Event()
+        delivered = False
+        self.inspect.return_value = result("verse")
+
+        async def call(method, params=None):
+            nonlocal delivered
+            if method == "getMe":
+                return {"id": BOT, "username": "family_bot", "can_read_all_group_messages": True}
+            if method == "getWebhookInfo":
+                return {"url": ""}
+            if method == "getChat":
+                return {"id": CHAT, "type": "supergroup"}
+            if method == "getUpdates":
+                if delivered:
+                    await marked.wait()
+                    raise asyncio.CancelledError
+                delivered = True
+                return [
+                    {
+                        "update_id": 1,
+                        "message": {
+                            "message_id": 1,
+                            "date": int(self.moment.timestamp()),
+                            "chat": {"id": CHAT, "type": "supergroup"},
+                            "from": {"id": CHILD},
+                            "caption": "Дело",
+                            "photo": [{"file_id": "verse", "width": 10, "height": 10}],
+                        },
+                    }
+                ]
+            result = await self.telegram_call(method, params)
+            if "✅ Выписать стих" in params.get("text", ""):
+                marked.set()
+            return result
+
+        self.telegram.call.side_effect = call
+        with (
+            patch("gerasibot.bot.Telegram", return_value=self.telegram),
+            patch("gerasibot.bot.run_daily_scheduler", new_callable=AsyncMock),
+            patch("gerasibot.bot.run_lesson_reminder_scheduler", new_callable=AsyncMock),
+            patch("gerasibot.bot.PhotoRequests") as private_photos,
+            patch(
+                "gerasibot.bot.Chores",
+                side_effect=lambda telegram, config, bot_id: Chores(
+                    telegram,
+                    config,
+                    bot_id=bot_id,
+                    directory=self.directory / "bot",
+                    clock=lambda: self.moment,
+                    inspect=self.inspect,
+                ),
+            ),
+        ):
+            private_photos.return_value.start = AsyncMock()
+            private_photos.return_value.aclose = AsyncMock()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(run_bot(replace(CONFIG, token="123:test")), 2)
+        self.inspect.assert_awaited_once()
+        self.assertTrue(self.sent)
+        self.assertTrue(all(message["chat_id"] == CHAT for message in self.sent.values()))

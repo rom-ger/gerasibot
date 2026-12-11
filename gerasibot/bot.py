@@ -5,6 +5,7 @@ import sys
 
 import httpx
 
+from .chores import Chores
 from .config import SCHEDULE_BUTTON_TEXT, Config, UserError, load_environment
 from .cookie_bridge import cookie_bridge
 from .foxford_api import FoxfordAPI
@@ -37,15 +38,19 @@ class BotHandler:
         publisher: SchedulePublisher,
         progress: ProgressPublisher | None = None,
         photos: PhotoRequests | None = None,
+        chores: Chores | None = None,
     ):
         self.telegram = telegram
         self.config = config
         self.publisher = publisher
         self.progress = progress
         self.photos = photos
+        self.chores = chores
         self.deliveries: dict[tuple[str, int], asyncio.Task] = {}
 
     async def handle(self, update: dict) -> None:
+        if self.chores is not None and await self.chores.handle(update):
+            return
         callback = update.get("callback_query")
         message = callback.get("message", {}) if callback else update.get("message", {})
         sender = callback.get("from", {}) if callback else message.get("from", {})
@@ -83,7 +88,7 @@ class BotHandler:
                         },
                     )
                 return
-        # Fail closed for all group messages/callbacks, non-admins and missing sender data.
+        # The Foxford menu only accepts private messages from administrators.
         if (
             chat.get("type") != "private"
             or chat.get("id") == self.config.family_chat_id
@@ -227,11 +232,30 @@ async def run_bot(config: Config) -> None:
         )
         photos = PhotoRequests(telegram, config)
         await photos.start()
-        handler = BotHandler(telegram, config, publisher, progress, photos)
-        scheduler = asyncio.create_task(run_daily_scheduler(config, publisher, progress=progress))
-        reminders = asyncio.create_task(run_lesson_reminder_scheduler(config, publisher))
+        chores = None
+        if config.chores_child_id is not None:
+            if not me.get("can_read_all_group_messages"):
+                try:
+                    membership = await telegram.call(
+                        "getChatMember", {"chat_id": config.family_chat_id, "user_id": me["id"]}
+                    )
+                except UserError:
+                    membership = {}
+                if membership.get("status") not in {"administrator", "creator"}:
+                    logger.warning(
+                        "Для фото с подписью «Дело» и обычных сообщений об оценках дайте "
+                        "боту права администратора семейного чата или отключите Privacy Mode."
+                    )
+            chores = Chores(telegram, config, bot_id=me["id"])
+        handler = BotHandler(telegram, config, publisher, progress, photos, chores)
+        schedulers = [
+            asyncio.create_task(run_daily_scheduler(config, publisher, progress=progress)),
+            asyncio.create_task(run_lesson_reminder_scheduler(config, publisher)),
+        ]
+        if chores is not None:
+            schedulers.append(asyncio.create_task(chores.run()))
         logger.info(
-            "Бот @%s запущен. Управление только для указанных администраторов в личных сообщениях.",
+            "Бот @%s запущен. Управление Фоксфордом для администраторов в личных сообщениях.",
             me["username"],
         )
         logger.info("Источник данных Фоксфорда: API.")
@@ -273,8 +297,12 @@ async def run_bot(config: Config) -> None:
                     logger.error("Ошибка Telegram: %s. Повторяю подключение.", error.code)
                     await asyncio.sleep(error.retry_after or 3)
         finally:
-            await asyncio.gather(stop_scheduler(scheduler), stop_scheduler(reminders))
-            await handler.aclose()
+            await asyncio.gather(*(stop_scheduler(scheduler) for scheduler in schedulers))
+            try:
+                await handler.aclose()
+            finally:
+                if chores is not None:
+                    chores.close()
 
 
 async def _main() -> None:

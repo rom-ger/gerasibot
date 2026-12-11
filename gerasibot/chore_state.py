@@ -1,0 +1,240 @@
+"""Transactional state for the family checklist and its Telegram deliveries."""
+
+import json
+import sqlite3
+from pathlib import Path
+
+from .cookie_bridge import _private_directory
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS days (
+    day TEXT PRIMARY KEY, assignment TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 0, rendered INTEGER NOT NULL DEFAULT -1
+);
+CREATE TABLE IF NOT EXISTS marks (
+    day TEXT NOT NULL, item TEXT NOT NULL, PRIMARY KEY (day, item)
+);
+CREATE TABLE IF NOT EXISTS grades (day TEXT PRIMARY KEY, grade TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS no_bonus (week TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS photos (
+    id INTEGER PRIMARY KEY, day TEXT NOT NULL, file_id TEXT, unique_id TEXT,
+    digest TEXT, status TEXT NOT NULL DEFAULT 'pending', result TEXT, item TEXT
+);
+CREATE INDEX IF NOT EXISTS photos_status ON photos (status, id);
+CREATE INDEX IF NOT EXISTS photos_day ON photos (day, status);
+CREATE TABLE IF NOT EXISTS publications (
+    kind TEXT NOT NULL, period TEXT NOT NULL, status TEXT NOT NULL,
+    message_id INTEGER, body TEXT, retry_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (kind, period)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS publications_message ON publications (message_id)
+    WHERE message_id IS NOT NULL;
+"""
+
+
+class ChoreState:
+    def __init__(self, path: Path, today: str):
+        _private_directory(path.parent)
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        try:
+            path.chmod(0o600)
+            self.db.executescript(SCHEMA)
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO days(day) VALUES (?)", (today,))
+                # A crash while sending leaves no way to know if Telegram created a message.
+                self.db.execute("UPDATE publications SET status='uncertain' WHERE status='sending'")
+        except BaseException:
+            self.db.close()
+            raise
+
+    def close(self):
+        self.db.close()
+
+    def first_day(self):
+        return self.db.execute("SELECT MIN(day) FROM days").fetchone()[0]
+
+    def _record(self, event):
+        return self.db.execute("INSERT OR IGNORE INTO events VALUES (?)", (event,)).rowcount
+
+    def day(self, day):
+        return self.db.execute("SELECT * FROM days WHERE day=?", (day,)).fetchone()
+
+    def marks(self, day):
+        return {
+            row["item"] for row in self.db.execute("SELECT item FROM marks WHERE day=?", (day,))
+        }
+
+    def _changed(self, day):
+        self.db.execute(
+            """INSERT INTO days(day, revision) VALUES (?, 1)
+               ON CONFLICT(day) DO UPDATE SET revision=revision+1""",
+            (day,),
+        )
+
+    def toggle(self, day, item, event):
+        with self.db:
+            if not self._record(event):
+                return
+            deleted = self.db.execute("DELETE FROM marks WHERE day=? AND item=?", (day, item))
+            if not deleted.rowcount:
+                self.db.execute("INSERT INTO marks VALUES (?, ?)", (day, item))
+            self._changed(day)
+
+    def assign(self, day, assignment, event):
+        with self.db:
+            if self._record(event):
+                self._changed(day)
+                self.db.execute("UPDATE days SET assignment=? WHERE day=?", (assignment, day))
+
+    def dirty_checklists(self):
+        return [
+            row["day"]
+            for row in self.db.execute(
+                """SELECT day FROM days JOIN publications
+                   ON kind='list' AND period=day AND status='sent'
+                   WHERE revision>rendered ORDER BY day"""
+            )
+        ]
+
+    def rendered(self, day, revision):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO days(day) VALUES (?)", (day,))
+            self.db.execute("UPDATE days SET rendered=? WHERE day=?", (revision, day))
+
+    def grade(self, grades, event):
+        with self.db:
+            if self._record(event):
+                self.db.executemany(
+                    """INSERT INTO grades VALUES (?, ?)
+                       ON CONFLICT(day) DO UPDATE SET grade=excluded.grade""",
+                    grades,
+                )
+
+    def grades(self, first, last):
+        return {
+            row["day"]: row["grade"]
+            for row in self.db.execute(
+                "SELECT * FROM grades WHERE day BETWEEN ? AND ?", (first, last)
+            )
+        }
+
+    def remove_bonus(self, week):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO no_bonus VALUES (?)", (week,))
+
+    def has_bonus(self, week):
+        return not self.db.execute("SELECT 1 FROM no_bonus WHERE week=?", (week,)).fetchone()
+
+    def enqueue_photo(self, message_id, day, file_id, unique_id):
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO photos(id, day, file_id, unique_id) VALUES (?, ?, ?, ?)",
+                (message_id, day, file_id, unique_id),
+            )
+
+    def next_photo(self):
+        return self.db.execute(
+            "SELECT * FROM photos WHERE status='pending' ORDER BY id LIMIT 1"
+        ).fetchone()
+
+    def photo(self, message_id):
+        return self.db.execute("SELECT * FROM photos WHERE id=?", (message_id,)).fetchone()
+
+    def photo_notices(self, first):
+        return list(
+            self.db.execute(
+                """SELECT photos.* FROM photos LEFT JOIN publications
+               ON kind='photo' AND period=CAST(photos.id AS TEXT)
+               WHERE day>=? AND (
+                   photos.status IN ('waiting','rejected') OR
+                   (photos.status='done' AND publications.status='sent')
+               ) ORDER BY photos.id""",
+                (first,),
+            )
+        )
+
+    def save_photo_result(self, photo, digest, result, status, item=None):
+        with self.db:
+            self.db.execute(
+                """UPDATE photos SET status=?, result=?, digest=?, item=?, file_id=NULL
+                   WHERE id=? AND status='pending'""",
+                (status, json.dumps(result), digest, item, photo["id"]),
+            )
+
+    def complete_photo(self, photo, item, digest, items):
+        """Apply one result and its checklist mark in the same transaction."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            current = self.photo(photo["id"])
+            if current["status"] not in ("pending", "waiting"):
+                return
+            duplicate = (
+                item == "table"
+                and self.db.execute(
+                    """SELECT 1 FROM photos WHERE day=? AND status='done'
+                   AND item='table' AND (digest=? OR unique_id=?)""",
+                    (photo["day"], digest, photo["unique_id"]),
+                ).fetchone()
+            )
+            checked = self.marks(photo["day"])
+            target = next((key for key in items if key not in checked), None)
+            if duplicate:
+                status, result = "rejected", "duplicate"
+            elif target is None:
+                status, result = "done", "already"
+            else:
+                status, result = "done", "marked"
+                self.db.execute("INSERT INTO marks VALUES (?, ?)", (photo["day"], target))
+                self._changed(photo["day"])
+            self.db.execute(
+                """UPDATE photos SET status=?, result=?, item=?, digest=?, file_id=NULL
+                   WHERE id=?""",
+                (status, json.dumps(result), item, digest, photo["id"]),
+            )
+
+    def reject_choice(self, photo, item):
+        with self.db:
+            self.db.execute(
+                """UPDATE photos SET status='rejected', result='"criteria"', item=?
+                   WHERE id=? AND status='waiting'""",
+                (item, photo["id"]),
+            )
+
+    def publication(self, kind, period):
+        return self.db.execute(
+            "SELECT * FROM publications WHERE kind=? AND period=?",
+            (kind, period),
+        ).fetchone()
+
+    def by_message(self, message_id):
+        return self.db.execute(
+            "SELECT * FROM publications WHERE message_id=?",
+            (message_id,),
+        ).fetchone()
+
+    def claim(self, kind, period, now):
+        with self.db:
+            return self.db.execute(
+                """INSERT INTO publications(kind, period, status) VALUES (?, ?, 'sending')
+                   ON CONFLICT(kind, period) DO UPDATE SET status='sending'
+                   WHERE status='retry' AND retry_at<=?""",
+                (kind, period, now),
+            ).rowcount
+
+    def delivery(self, kind, period, status, *, message_id=None, body=None, retry_at=0):
+        with self.db:
+            self.db.execute(
+                """UPDATE publications SET status=?, message_id=COALESCE(?, message_id),
+                   body=COALESCE(?, body), retry_at=? WHERE kind=? AND period=?""",
+                (status, message_id, body, retry_at, kind, period),
+            )
+
+    def recover_message(self, kind, period, message_id):
+        with self.db:
+            self.db.execute(
+                """UPDATE OR IGNORE publications SET status='sent', message_id=?, retry_at=0
+                   WHERE kind=? AND period=? AND status='uncertain'""",
+                (message_id, kind, period),
+            )

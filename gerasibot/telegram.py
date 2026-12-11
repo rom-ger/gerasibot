@@ -27,6 +27,14 @@ class Telegram:
             if not isinstance(body, dict):
                 raise ValueError("Invalid Telegram response")
             if not body.get("ok"):
+                if (
+                    method == "editMessageText"
+                    and body.get("error_code") == 400
+                    and str(body.get("description", "")).startswith(
+                        "Bad Request: message is not modified"
+                    )
+                ):
+                    return True
                 raise UserError(
                     f"TELEGRAM_{body.get('error_code', response.status_code)}",
                     "Telegram отклонил запрос.",

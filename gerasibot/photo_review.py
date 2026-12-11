@@ -81,10 +81,6 @@ class PhotoReviewer:
         self.config = config
 
     async def check(self, directory: Path, history: list[dict], images: list[Path]) -> dict:
-        await assert_codex_login(self.config)
-        _write_private(directory / "schema.json", json.dumps(REVIEW_SCHEMA))
-        answer = directory / "answer.json"
-        answer.unlink(missing_ok=True)
         order = [{"photo": index, "name": image.name} for index, image in enumerate(images, 1)]
         prompt = (
             INSTRUCTIONS
@@ -93,49 +89,61 @@ class PhotoReviewer:
             + "\nИстория проверки (JSON; photos ссылаются на имена выше):\n"
             + json.dumps(history, ensure_ascii=False)
         )
-        try:
-            process = await asyncio.create_subprocess_exec(
-                self.config.codex_bin,
-                *review_args(self.config, directory, images),
-                env=codex_environment(),
-                start_new_session=os.name != "nt",
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+        result = await review_images(self.config, directory, images, REVIEW_SCHEMA, prompt)
+        if (
+            set(result) != {"status", "message"}
+            or result["status"] not in ("complete", "needs_clarification")
+            or not isinstance(result["message"], str)
+            or not 1 <= len(result["message"].strip()) <= 3500
+        ):
+            raise UserError("PHOTO_CODEX_RESULT", "Codex вернул неполный результат проверки фото.")
+        return {**result, "message": result["message"].strip()}
+
+
+async def review_images(
+    config: Config, directory: Path, images: list[Path], schema: dict, prompt: str
+) -> dict:
+    await assert_codex_login(config)
+    _write_private(directory / "schema.json", json.dumps(schema))
+    answer = directory / "answer.json"
+    answer.unlink(missing_ok=True)
+    try:
+        process = await asyncio.create_subprocess_exec(
+            config.codex_bin,
+            *review_args(config, directory, images),
+            env=codex_environment(),
+            start_new_session=os.name != "nt",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except OSError:
+        raise UserError(
+            "PHOTO_CODEX_START", "Не удалось запустить Codex для проверки фото."
+        ) from None
+    try:
+        await asyncio.wait_for(process.communicate(prompt.encode()), config.photo_timeout)
+        if process.returncode != 0:
+            raise UserError(
+                "PHOTO_CODEX_FAILED",
+                "Codex не завершил проверку фото. Проверьте вход через ChatGPT и лимиты аккаунта.",
             )
-        except OSError:
-            raise UserError(
-                "PHOTO_CODEX_START", "Не удалось запустить Codex для проверки фото."
-            ) from None
         try:
-            await asyncio.wait_for(process.communicate(prompt.encode()), self.config.photo_timeout)
-            if process.returncode != 0:
-                raise UserError(
-                    "PHOTO_CODEX_FAILED",
-                    "Codex не завершил проверку фото. Проверьте вход через ChatGPT и лимиты аккаунта.",
-                )
-            try:
-                if answer.is_symlink() or answer.stat().st_size > 32 * 1024:
-                    raise ValueError
-                answer.chmod(0o600)
-                result = json.loads(answer.read_text())
-                if (
-                    not isinstance(result, dict)
-                    or set(result) != {"status", "message"}
-                    or result["status"] not in {"complete", "needs_clarification"}
-                    or not isinstance(result["message"], str)
-                    or not 1 <= len(result["message"].strip()) <= 3500
-                ):
-                    raise ValueError
-            except (OSError, ValueError, TypeError):
-                raise UserError(
-                    "PHOTO_CODEX_RESULT", "Codex вернул неполный результат проверки фото."
-                ) from None
-            return {**result, "message": result["message"].strip()}
-        except TimeoutError:
+            if answer.is_symlink() or answer.stat().st_size > 32 * 1024:
+                raise ValueError
+            answer.chmod(0o600)
+            result = json.loads(answer.read_text())
+            if not isinstance(result, dict):
+                raise ValueError
+        except (OSError, ValueError, TypeError):
             raise UserError(
-                "PHOTO_CODEX_TIMEOUT",
-                "Codex не успел проверить фотографии. Повторите запрос позже.",
+                "PHOTO_CODEX_RESULT", "Codex вернул неполный результат проверки фото."
             ) from None
-        finally:
-            await _terminate_tree(process)
+        return result
+    except TimeoutError:
+        raise UserError(
+            "PHOTO_CODEX_TIMEOUT",
+            "Codex не успел проверить фотографии. Повторите запрос позже.",
+        ) from None
+    finally:
+        await _terminate_tree(process)
