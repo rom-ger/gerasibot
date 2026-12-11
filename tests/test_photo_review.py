@@ -15,6 +15,7 @@ from gerasibot.telegram import Telegram
 
 CONFIG = Config.from_env({})
 COMPLETE = {"status": "complete", "message": "Всё верно"}
+MODEL_COMPLETE = {**COMPLETE, "handwriting": None}
 
 
 class PhotoReviewerTests(unittest.IsolatedAsyncioTestCase):
@@ -26,7 +27,7 @@ class PhotoReviewerTests(unittest.IsolatedAsyncioTestCase):
         for image in self.images:
             image.write_bytes(b"\xff\xd8\xffimage")
 
-    async def run_reviewer(self, value=COMPLETE):
+    async def run_reviewer(self, value=MODEL_COMPLETE):
         process = AsyncMock()
         process.returncode = 0
 
@@ -78,14 +79,41 @@ class PhotoReviewerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_question_is_returned_without_waiting_inside_codex(self):
         value = {"status": "needs_clarification", "message": "Пришли условие"}
-        self.assertEqual(await self.run_reviewer(value), value)
+        self.assertEqual(await self.run_reviewer({**value, "handwriting": None}), value)
+
+    async def test_handwriting_score_is_rendered_separately_with_its_color(self):
+        examples = [(0, "🔴"), (4, "🔴"), (5, "🟡"), (7, "🟡"), (8, "🟢"), (10, "🟢")]
+        for score, marker in examples:
+            with self.subTest(score=score):
+                result = await self.run_reviewer(
+                    {
+                        **MODEL_COMPLETE,
+                        "handwriting": {"score": score, "feedback": "Разборчивая запись."},
+                    }
+                )
+                self.assertEqual(result["status"], "complete")
+                self.assertEqual(
+                    result["message"],
+                    f"Всё верно\n\n{marker} Почерк — {score}/10\nРазборчивая запись.",
+                )
+
+    async def test_handwriting_score_outside_the_scale_is_rejected(self):
+        for score in (-1, 11, 6.5, True):
+            with self.subTest(score=score), self.assertRaises(UserError) as error:
+                await self.run_reviewer(
+                    {
+                        **MODEL_COMPLETE,
+                        "handwriting": {"score": score, "feedback": "Разборчивая запись."},
+                    }
+                )
+            self.assertEqual(error.exception.code, "PHOTO_CODEX_RESULT")
 
     async def test_unknown_status_or_oversized_output_is_rejected(self):
         for value in [
-            {"status": "unknown", "message": "Непонятно"},
-            {"status": "complete", "message": " "},
-            {"status": "complete", "message": "А" * 3501},
-            {"status": "complete", "message": "OK", "command": "do not run"},
+            {**MODEL_COMPLETE, "status": "unknown"},
+            {**MODEL_COMPLETE, "message": " "},
+            {**MODEL_COMPLETE, "message": "А" * 3501},
+            {**MODEL_COMPLETE, "command": "do not run"},
         ]:
             with self.subTest(value=list(value)), self.assertRaises(UserError) as error:
                 await self.run_reviewer(value)
