@@ -49,7 +49,8 @@ class Chore:
 
 
 def checklist(day: date, assignment: str = "") -> list[tuple[str, list[Chore]]]:
-    schoolday = day.weekday() < 5
+    weekday = day.weekday()
+    schoolday = weekday < 5
     care = "Умыться, почистить зубы и причесаться"
     if schoolday:
         care += ", нанести эмолент"
@@ -73,7 +74,7 @@ def checklist(day: date, assignment: str = "") -> list[tuple[str, list[Chore]]]:
             Chore("shower", "Сходить в душ", "Душ"),
             Chore("emollient", "Нанести эмолент", "Эмолент после уроков"),
         ]
-        if day.weekday() in (0, 2, 3):
+        if weekday in (0, 2, 3):
             afternoon.extend(
                 [
                     Chore("chess", "Позаниматься шахматами", "Шахматы"),
@@ -91,6 +92,10 @@ def checklist(day: date, assignment: str = "") -> list[tuple[str, list[Chore]]]:
                     ],
                 ),
             ]
+        )
+    if weekday != 6:
+        sections.append(
+            ("В течение дня", [Chore("faucets", "Протереть все краны", "Протереть все краны")])
         )
     return sections
 

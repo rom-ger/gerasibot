@@ -143,6 +143,18 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
             self.sent[message_id]["text"],
         )
         self.assertIn("Вынести мусор", self.sent[message_id]["text"])
+        self.assertIn("⬜ Протереть все краны", self.sent[message_id]["text"].splitlines())
+
+    async def test_faucets_can_be_marked_without_photo_on_saturday(self):
+        saturday = "2026-12-12"
+        self.set_time(saturday, "08:10")
+        await self.service.tick()
+        message_id = self.publication("list", saturday)
+        button = {"text": "⬜ Протереть все краны", "callback_data": f"ch:mark:{saturday}:faucets"}
+        self.assertIn([button], self.sent[message_id]["reply_markup"]["inline_keyboard"])
+        await self.click(message_id, f"mark:{saturday}:faucets", "wipe-faucets")
+        await self.service.tick()
+        self.assertIn("✅ Протереть все краны", self.sent[message_id]["text"].splitlines())
 
     async def test_weekend_and_catchup_send_only_current_reminder_then_weekly_total(self):
         await self.service.tick()
@@ -162,6 +174,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
             "душ",
             "со стола",
             "шахматами",
+            "краны",
         ):
             self.assertNotIn(excluded, today)
         self.assertIsNone(self.service.state.publication("child", SUNDAY))
