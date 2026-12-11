@@ -132,7 +132,10 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.service.tick()
         self.assertEqual(list(self.sent), [message_id])
         self.assertIn("✅ Помолиться", self.sent[message_id]["text"])
-        self.assertIn("📷 Умыться", self.sent[message_id]["text"])
+        self.assertIn(
+            "⬜ Умыться, почистить зубы и завязать хвост, нанести эмолент 📷",
+            self.sent[message_id]["text"],
+        )
         self.assertIn("Вынести мусор", self.sent[message_id]["text"])
 
     async def test_weekend_and_catchup_send_only_current_reminder_then_weekly_total(self):
@@ -178,6 +181,10 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.message(12, "Дело", photo="image-a"))
         self.assertFalse(await self.message(13, "Дело", user=CHILD, photo="image-a", chat=-123))
         self.assertTrue(await self.message(14, "Дело", user=CHILD, photo="image-a"))
+        await self.service.tick()
+        start = self.publication("photo-start", "14")
+        self.assertIn("Начинаю проверку", self.sent[start]["text"])
+        self.assertEqual(self.sent[start]["reply_parameters"]["message_id"], 14)
         started = asyncio.Event()
 
         async def interrupted(*args):
@@ -195,20 +202,37 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.inspect.side_effect = None
         self.service.work.mkdir(exist_ok=True)
         await self.service._review_photo(self.service.state.next_photo())
+        self.restart()
+        await self.service.tick()
         self.assertEqual(self.service.state.marks(MONDAY), {"table1"})
+        self.assertEqual(start, self.publication("photo-start", "14"))
+        first_result = self.publication("photo-result", "14")
+        self.assertIn("дело отмечено — убрать со стола · 1-й раз", self.sent[first_result]["text"])
         # Same Telegram delivery, followed by resubmission as a new message.
         await self.message(14, "Дело", user=CHILD, photo="image-a")
+        await self.service.tick()
         self.assertIsNone(self.service.state.next_photo())
         await self.message(15, "дело", user=CHILD, photo="image-a")
+        await self.service.tick()
         await self.service._review_photo(self.service.state.next_photo())
         self.assertEqual(self.service.state.marks(MONDAY), {"table1"})
         await self.message(16, "Дело", user=CHILD, photo="image-b")
+        await self.service.tick()
         await self.service._review_photo(self.service.state.next_photo())
+        await self.service.tick()
         self.assertEqual(self.service.state.marks(MONDAY), {"table1", "table2"})
+        second_result = self.publication("photo-result", "16")
+        self.assertIn("дело отмечено — убрать со стола · 2-й раз", self.sent[second_result]["text"])
+        self.assertIsNone(self.service.state.publication("photo-result", "15"))
+        self.restart()
+        sent = set(self.sent)
+        await self.service.tick()
+        self.assertEqual(sent, set(self.sent))
 
     async def test_ambiguous_photo_needs_choice_without_marking_other_items(self):
         self.inspect.return_value = result("care", "stretch")
         await self.message(11, "Дело", user=CHILD, photo="image-a")
+        await self.service.tick()
         self.service.work.mkdir()
         await self.service._review_photo(self.service.state.next_photo())
         await self.service.tick()
@@ -219,7 +243,9 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.click(notice, "photo:11:care", "pick")
         await self.service.tick()
         self.assertEqual(self.service.state.marks(MONDAY), {"care"})
-        self.assertIn("утренний уход", self.sent[notice]["text"])
+        self.assertFalse(self.sent[notice]["reply_markup"]["inline_keyboard"])
+        confirmation = self.publication("photo-result", "11")
+        self.assertIn("дело отмечено — утренний уход", self.sent[confirmation]["text"])
 
     async def test_uncertain_send_is_not_repeated_and_can_recover_from_its_callback(self):
         async def uncertain(method, params):
@@ -263,7 +289,14 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
     async def test_bot_polls_family_photo_and_publishes_mark_in_the_family_chat(self):
         marked = asyncio.Event()
         delivered = False
-        self.inspect.return_value = result("verse")
+
+        async def inspect(_directory, _image):
+            self.assertTrue(
+                any("Начинаю проверку" in message["text"] for message in self.sent.values())
+            )
+            return result("verse")
+
+        self.inspect.side_effect = inspect
 
         async def call(method, params=None):
             nonlocal delivered
@@ -292,7 +325,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
                     }
                 ]
             result = await self.telegram_call(method, params)
-            if "✅ Выписать стих" in params.get("text", ""):
+            if "дело отмечено — выписать стих" in params.get("text", ""):
                 marked.set()
             return result
 
@@ -321,3 +354,12 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.inspect.assert_awaited_once()
         self.assertTrue(self.sent)
         self.assertTrue(all(message["chat_id"] == CHAT for message in self.sent.values()))
+        replies = [message for message in self.sent.values() if message.get("reply_parameters")]
+        self.assertEqual([message["reply_parameters"]["message_id"] for message in replies], [1, 1])
+        self.assertIn("Начинаю проверку", replies[0]["text"])
+        self.assertIn("дело отмечено — выписать стих", replies[1]["text"])
+        self.assertTrue(
+            any(
+                "✅ Выписать стих из Библии 📷" in message["text"] for message in self.sent.values()
+            )
+        )

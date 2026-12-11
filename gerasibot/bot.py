@@ -223,13 +223,6 @@ async def run_bot(config: Config) -> None:
         publisher = SchedulePublisher(
             telegram, config, foxford.schedule, browser_lock, cache_source="api"
         )
-        progress = ProgressPublisher(
-            telegram,
-            config,
-            publisher,
-            browser_lock,
-            inspect=lambda _config, day, kind, lessons: foxford.progress(day, kind, lessons),
-        )
         photos = PhotoRequests(telegram, config)
         await photos.start()
         chores = None
@@ -247,6 +240,14 @@ async def run_bot(config: Config) -> None:
                         "боту права администратора семейного чата или отключите Privacy Mode."
                     )
             chores = Chores(telegram, config, bot_id=me["id"])
+        progress = ProgressPublisher(
+            telegram,
+            config,
+            publisher,
+            browser_lock,
+            inspect=lambda _config, day, kind, lessons: foxford.progress(day, kind, lessons),
+            on_homework_complete=chores.mark_interactives if chores is not None else None,
+        )
         handler = BotHandler(telegram, config, publisher, progress, photos, chores)
         schedulers = [
             asyncio.create_task(run_daily_scheduler(config, publisher, progress=progress)),

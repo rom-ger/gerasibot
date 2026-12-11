@@ -82,6 +82,15 @@ class ChoreState:
                 self.db.execute("INSERT INTO marks VALUES (?, ?)", (day, item))
             self._changed(day)
 
+    def mark(self, day, item):
+        with self.db:
+            added = self.db.execute(
+                "INSERT OR IGNORE INTO marks VALUES (?, ?)", (day, item)
+            ).rowcount
+            if added:
+                self._changed(day)
+        return bool(added)
+
     def assign(self, day, assignment, event):
         with self.db:
             if self._record(event):
@@ -134,9 +143,26 @@ class ChoreState:
                 (message_id, day, file_id, unique_id),
             )
 
+    def photos_to_start(self, now):
+        return [
+            row["id"]
+            for row in self.db.execute(
+                """SELECT photos.id FROM photos LEFT JOIN publications
+                   ON kind='photo-start' AND period=CAST(photos.id AS TEXT)
+                   WHERE photos.status='pending' AND (
+                       publications.status IS NULL OR
+                       (publications.status='retry' AND retry_at<=?)
+                   ) ORDER BY photos.id""",
+                (now,),
+            )
+        ]
+
     def next_photo(self):
         return self.db.execute(
-            "SELECT * FROM photos WHERE status='pending' ORDER BY id LIMIT 1"
+            """SELECT photos.* FROM photos JOIN publications
+               ON kind='photo-start' AND period=CAST(photos.id AS TEXT)
+               WHERE photos.status='pending' AND publications.status IN ('sent','uncertain','failed')
+               ORDER BY photos.id LIMIT 1"""
         ).fetchone()
 
     def photo(self, message_id):
@@ -145,13 +171,22 @@ class ChoreState:
     def photo_notices(self, first):
         return list(
             self.db.execute(
-                """SELECT photos.* FROM photos LEFT JOIN publications
-               ON kind='photo' AND period=CAST(photos.id AS TEXT)
-               WHERE day>=? AND (
-                   photos.status IN ('waiting','rejected') OR
-                   (photos.status='done' AND publications.status='sent')
+                """SELECT photos.* FROM photos LEFT JOIN publications AS notice
+               ON notice.period=CAST(photos.id AS TEXT) AND notice.kind='photo'
+               LEFT JOIN publications AS started
+               ON started.period=CAST(photos.id AS TEXT) AND started.kind='photo-start'
+               LEFT JOIN publications AS confirmation
+               ON confirmation.period=CAST(photos.id AS TEXT) AND confirmation.kind='photo-result'
+               WHERE (
+                   day>=? AND (
+                       photos.status IN ('waiting','rejected') OR
+                       (photos.status='done' AND (notice.status='sent' OR started.status IS NOT NULL))
+                   )
+               ) OR (
+                   photos.status='marked' AND
+                   (day>=? OR confirmation.status IS NULL OR confirmation.status='retry')
                ) ORDER BY photos.id""",
-                (first,),
+                (first, first),
             )
         )
 
@@ -173,7 +208,7 @@ class ChoreState:
             duplicate = (
                 item == "table"
                 and self.db.execute(
-                    """SELECT 1 FROM photos WHERE day=? AND status='done'
+                    """SELECT 1 FROM photos WHERE day=? AND status IN ('done','marked')
                    AND item='table' AND (digest=? OR unique_id=?)""",
                     (photo["day"], digest, photo["unique_id"]),
                 ).fetchone()
@@ -185,7 +220,7 @@ class ChoreState:
             elif target is None:
                 status, result = "done", "already"
             else:
-                status, result = "done", "marked"
+                status, result = "marked", target
                 self.db.execute("INSERT INTO marks VALUES (?, ?)", (photo["day"], target))
                 self._changed(photo["day"])
             self.db.execute(

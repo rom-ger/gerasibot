@@ -12,6 +12,7 @@ from .schedule import lesson_identity
 
 KINDS = {"classwork", "homework"}
 OUTCOMES = ("excellent", "mistakes", "incorrect", "pending")
+ANSWERED_STATUSES = {"excellent", "mistakes", "incorrect"}
 # Полный балл, половина, ноль за неверный ответ и за пропуск. Знаменатель — все задания.
 SCORE_WEIGHTS = {"excellent": 2, "mistakes": 1, "incorrect": 0, "pending": 0}
 ROOT_KEYS = {
@@ -220,6 +221,16 @@ def _lesson_counts(row: dict, *, homework: bool) -> dict[str, int]:
     return dict(Counter(task["status"] for task in tasks))
 
 
+def homework_is_complete(value: dict) -> bool:
+    tasks = [
+        task
+        for lesson in value["lessons"]
+        for section in ("required", "extra")
+        for task in lesson[section]
+    ]
+    return bool(tasks) and all(task["status"] in ANSWERED_STATUSES for task in tasks)
+
+
 def _outcome_lines(counts: dict[str, int], *, homework: bool) -> list[str]:
     labels = ("без ошибок", "частично верно" if homework else "с ошибками", "неверно", "без ответа")
     symbols = ("🟢", "🟠", "🔴", "⚪")
@@ -259,7 +270,7 @@ def format_progress(value: dict, config: Config) -> list[str]:
         if homework:
             for key, label in (("required", "Обязательные"), ("extra", "Дополнительные")):
                 tasks = row[key]
-                done = sum(task["status"] not in {"pending", "unavailable"} for task in tasks)
+                done = sum(task["status"] in ANSWERED_STATUSES for task in tasks)
                 if tasks:
                     percent = performance_percent(tasks)
                     score = f" · {percent}%" if percent is not None else ""

@@ -91,6 +91,10 @@ class Chores:
     def close(self):
         self.state.close()
 
+    def mark_interactives(self, day: date):
+        if self.state.mark(day.isoformat(), "interactive"):
+            self.changed.set()
+
     async def run(self):
         photos = asyncio.create_task(self._run_photo_queue())
         try:
@@ -143,7 +147,7 @@ class Chores:
                 self.state.enqueue_photo(
                     message_id, day.isoformat(), photo["file_id"], photo.get("file_unique_id")
                 )
-                self.photo_ready.set()
+                self.changed.set()
                 return True
         if user in self.config.admin_ids and isinstance(message.get("text"), str):
             return self._parent_text(message, day)
@@ -239,6 +243,7 @@ class Chores:
 
     async def tick(self):
         now = self.now()
+        await self._announce_photos(now.timestamp())
         day = now.date()
         period = day.isoformat()
         dirty = self.state.dirty_checklists()
@@ -281,6 +286,17 @@ class Chores:
         for photo in self.state.photo_notices((day - DAY).isoformat()):
             await self._publish_photo_notice(photo)
 
+    async def _announce_photos(self, now):
+        for message_id in self.state.photos_to_start(now):
+            await self._publish(
+                "photo-start",
+                str(message_id),
+                f"{self.child}, фото получено. Начинаю проверку.",
+                reply_to=message_id,
+                once=True,
+            )
+            self.photo_ready.set()
+
     def _list_message(self, period):
         record = self.state.publication("list", period)
         return record["message_id"] if record else None
@@ -308,13 +324,19 @@ class Chores:
         for title, chores in sections:
             lines.extend(("", f"<b>{title}</b>"))
             for chore in chores:
-                done = chore.key in marks
-                icon = "✅" if done else "📷" if chore.photo_required else "⬜"
-                lines.append(f"{icon} {escape(chore.label)}")
-                keyboard.append([_button(f"{icon} {chore.button}", f"mark:{period}:{chore.key}")])
+                icon = "✅" if chore.key in marks else "⬜"
+                camera = " 📷" if chore.photo_required else ""
+                lines.append(f"{icon} {escape(chore.label)}{camera}")
+                keyboard.append(
+                    [_button(f"{icon} {chore.button}{camera}", f"mark:{period}:{chore.key}")]
+                )
                 total += 1
         lines.extend(
-            ("", f"Отмечено {len(marks)} из {total}.", "📷 Пришли фото с подписью «Дело».")
+            (
+                "",
+                f"Отмечено {len(marks)} из {total}.",
+                "📷 Для этих дел пришли фото с подписью «Дело».",
+            )
         )
         if await self._publish("list", period, "\n".join(lines), keyboard):
             self.state.rendered(period, state["revision"] if state else 0)
@@ -470,6 +492,21 @@ class Chores:
     async def _publish_photo_notice(self, photo):
         period = str(photo["id"])
         result = json.loads(photo["result"])
+        if photo["status"] == "marked":
+            label = PHOTO_LABELS[photo["item"]]
+            if photo["item"] == "table":
+                label += f" · {result.removeprefix('table')}-й раз"
+            await self._publish(
+                "photo-result",
+                period,
+                f"{self.child}, дело отмечено — {label.lower()}.",
+                reply_to=photo["id"],
+                once=True,
+            )
+            previous = self.state.publication("photo", period)
+            if previous and previous["status"] == "sent":
+                await self._publish("photo", period, "Проверка фото завершена.")
+            return
         buttons = None
         if photo["status"] == "waiting":
             targets = photo_targets(date.fromisoformat(photo["day"]))
@@ -487,7 +524,7 @@ class Chores:
         elif result == "failed":
             text = "не удалось проверить фото. Попробуй прислать его ещё раз с подписью «Дело»."
         elif result == "already":
-            text = "это дело уже отмечено."
+            text = f"дело «{PHOTO_LABELS[photo['item']].lower()}» уже отмечено."
         else:
             text = f"дело отмечено — {PHOTO_LABELS[photo['item']].lower()}."
         await self._publish("photo", period, f"{self.child}, {text}", buttons, reply_to=photo["id"])

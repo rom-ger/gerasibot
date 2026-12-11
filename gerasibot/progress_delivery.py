@@ -2,11 +2,13 @@
 
 import asyncio
 import logging
+from collections.abc import Callable
+from datetime import date
 from zoneinfo import ZoneInfo
 
 from .config import Config, UserError
 from .day_schedule import classwork_due, report_lessons, require_weekday
-from .progress import KINDS, format_progress
+from .progress import KINDS, format_progress, homework_is_complete
 from .schedule import lesson_identity
 from .telegram import AccountRequests
 
@@ -23,6 +25,7 @@ class ProgressPublisher:
         *,
         inspect,
         clock=None,
+        on_homework_complete: Callable[[date], None] | None = None,
     ):
         self.telegram = telegram
         self.config = config
@@ -30,6 +33,7 @@ class ProgressPublisher:
         self.browser_lock = browser_lock
         self.inspect = inspect
         self.clock = clock or schedules.clock
+        self.on_homework_complete = on_homework_complete
         self.jobs = {}
 
     async def request(self, kind: str, *, manual: bool = True):
@@ -62,7 +66,13 @@ class ProgressPublisher:
             self.jobs[key] = AccountRequests(
                 lambda: self._publish(day, kind, targets), self.config.cooldown
             )
-        return await self.jobs[key].request()
+        delivery = await self.jobs[key].request()
+        if not manual and delivery["homework_complete"] and self.on_homework_complete is not None:
+            try:
+                self.on_homework_complete(day)
+            except Exception:
+                logger.error("Отчёт отправлен, но не удалось сохранить отметку за интерактивы.")
+        return delivery["sent"]
 
     async def _publish(self, day, kind: str, targets: list[dict]):
         async with self.browser_lock:
@@ -80,7 +90,10 @@ class ProgressPublisher:
                 "sendMessage", {"chat_id": self.config.family_chat_id, "text": text}
             )
         logger.info("Отчёт %s отправлен в семейную группу (%s сообщ.).", kind, len(messages))
-        return sent
+        return {
+            "sent": sent,
+            "homework_complete": kind == "homework" and homework_is_complete(value),
+        }
 
     async def aclose(self):
         await asyncio.gather(*(job.aclose() for job in self.jobs.values()))

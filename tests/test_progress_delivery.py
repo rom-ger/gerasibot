@@ -14,6 +14,7 @@ from test_schedule import CONFIG, SCHEDULE
 from test_schedule_delivery import callback
 
 from gerasibot.bot import BotHandler
+from gerasibot.chores import Chores
 from gerasibot.config import UserError
 from gerasibot.progress_delivery import ProgressPublisher
 from gerasibot.schedule_delivery import SchedulePublisher, process_progress_once
@@ -193,6 +194,67 @@ class ProgressDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.telegram.call.assert_not_awaited()
             self.schedules.report_error.assert_awaited_once()
             self.assertEqual(self.schedules.report_error.call_args.args[0], 189815350)
+
+    async def test_scheduled_homework_with_all_answers_marks_interactives_once(self):
+        moment = NOON.replace(hour=17, minute=30)
+        service = self.make_progress(moment=moment)
+        value = progress_value("homework")
+        for task in value["lessons"][0]["extra"]:
+            task["status"] = "incorrect"
+        self.inspect.return_value = value
+        self.schedules.store.load.return_value = None
+        day = moment.date().isoformat()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            chores = Chores(
+                self.telegram,
+                replace(CONFIG, chores_child_id=321),
+                bot_id=101,
+                directory=root / "chores",
+                clock=self.clock,
+            )
+            try:
+                service.on_homework_complete = chores.mark_interactives
+                await chores.tick()
+                await service.request("homework")
+                self.assertEqual(chores.state.marks(day), set())
+                await process_progress_once(
+                    CONFIG, self.schedules, service, state_dir=root / "reports", now=moment
+                )
+                self.assertEqual(chores.state.marks(day), {"interactive"})
+                revision = chores.state.day(day)["revision"]
+                await chores.tick()
+                method, params = self.telegram.call.call_args.args
+                self.assertEqual(method, "editMessageText")
+                self.assertEqual(params["message_id"], 10)
+                self.assertIn("✅ Сделать интерактивы", params["text"])
+                await service.request("homework", manual=False)
+                self.assertEqual(chores.state.day(day)["revision"], revision)
+            finally:
+                chores.close()
+
+    async def test_incomplete_empty_or_unsent_homework_cannot_mark_interactives(self):
+        service = self.make_progress(moment=NOON.replace(hour=17, minute=30))
+        service.on_homework_complete = Mock()
+        for status in ("pending", "unavailable"):
+            with self.subTest(status=status):
+                value = progress_value("homework")
+                for task in value["lessons"][0]["extra"]:
+                    task["status"] = status
+                self.inspect.return_value = value
+                await service.request("homework", manual=False)
+                service.on_homework_complete.assert_not_called()
+        value["lessons"][0].update(required=[], extra=[])
+        await service.request("homework", manual=False)
+        service.on_homework_complete.assert_not_called()
+
+        value = progress_value("homework")
+        value["lessons"][0]["extra"] = []
+        self.inspect.return_value = value
+        self.telegram.call.side_effect = UserError("TELEGRAM_NETWORK", "Сеть недоступна.")
+        with self.assertRaises(UserError):
+            await service.request("homework", manual=False)
+        service.on_homework_complete.assert_not_called()
 
     async def test_schedule_is_cached_before_family_delivery_and_reused_for_reports(self):
         store = Mock(load=Mock(return_value=None))
