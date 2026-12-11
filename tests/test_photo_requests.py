@@ -199,9 +199,9 @@ class PhotoRequestTests(unittest.IsolatedAsyncioTestCase):
         await self.service.handle(message())
         question_id = await self.waiting()
         self.assertEqual(len(self.turns), 1)
-        self.assertEqual(
-            self.private_messages()[-1]["reply_markup"], {"force_reply": True, "selective": False}
-        )
+        sent_question = self.private_messages()[-1]
+        self.assertNotIn("reply_markup", sent_question)
+        self.assertIn("Выберите «Ответить» на этом сообщении", sent_question["text"])
         for update in [
             message(2, photo=False, text="Ответ"),
             message(3, photo=False, text="Ответ", reply=question_id + 1),

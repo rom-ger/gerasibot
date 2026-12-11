@@ -284,7 +284,7 @@ class PhotoRequests:
         self.jobs[identifier] = job
         self._spawn(self._run(job))
 
-    async def _send(self, job, text: str, *, question: bool = False) -> int:
+    async def _send(self, job, text: str) -> int:
         params = {
             "chat_id": job["chat_id"],
             "text": text,
@@ -295,8 +295,6 @@ class PhotoRequests:
         }
         if type(job.get("topic_id")) is int:
             params["message_thread_id"] = job["topic_id"]
-        if question:
-            params["reply_markup"] = {"force_reply": True, "selective": False}
         response = await self.telegram.call("sendMessage", params)
         if not isinstance(response, dict) or type(response.get("message_id")) is not int:
             raise UserError(
@@ -365,8 +363,7 @@ class PhotoRequests:
                     job,
                     "❓ "
                     + result["message"]
-                    + "\n\nОтветьте именно на это сообщение. Я подожду 30 минут.",
-                    question=True,
+                    + "\n\nВыберите «Ответить» на этом сообщении. Я подожду 30 минут.",
                 )
                 job.update(
                     state="waiting",
