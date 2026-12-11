@@ -13,11 +13,16 @@ from gerasibot.config import Config, UserError
 CHAT = -100123456
 CHILD = 321
 PARENT = 123
+MOTHER = 234
 BOT = 101
 MONDAY = "2026-12-07"
 SUNDAY = "2026-12-13"
 CONFIG = Config.from_env(
-    {"FAMILY_CHAT_ID": str(CHAT), "ADMIN_USER_IDS": str(PARENT), "CHORES_CHILD_ID": str(CHILD)}
+    {
+        "FAMILY_CHAT_ID": str(CHAT),
+        "ADMIN_USER_IDS": f"{MOTHER},{PARENT}",
+        "CHORES_CHILD_ID": str(CHILD),
+    }
 )
 ITEMS = ("verse", "care", "stretch", "room", "table")
 
@@ -161,7 +166,10 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(excluded, today)
         self.assertIsNone(self.service.state.publication("child", SUNDAY))
         parents = self.publication("parents", SUNDAY)
-        self.assertIn("tg://user?id=123", self.sent[parents]["text"])
+        self.assertIn(
+            f'<a href="tg://user?id={PARENT}">папа</a>, <a href="tg://user?id={MOTHER}">мама</a>',
+            self.sent[parents]["text"],
+        )
         await self.click(parents, f"grade:{SUNDAY}:+", "child-grade")
         self.assertNotIn(SUNDAY, self.service.state.grades(MONDAY, SUNDAY))
         await self.click(parents, f"grade:{SUNDAY}:+", "parent-grade", PARENT)
@@ -184,7 +192,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
     async def test_confirmation_for_text_grades_retries_after_restart_without_duplicates(self):
         tuesday = "2026-12-08"
         self.set_time(tuesday, "09:00")
-        self.assertTrue(await self.message(10, "Пн +, Вт -"))
+        self.assertTrue(await self.message(10, "Пн +, Вт -", user=MOTHER))
         self.assertEqual(self.service.state.grades(MONDAY, tuesday), {MONDAY: "+", tuesday: "-"})
 
         async def rate_limit(method, params):
@@ -203,10 +211,10 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         confirmation = self.sent[self.publication("grade", "message:10")]
         self.assertEqual(confirmation["chat_id"], CHAT)
         self.assertEqual(confirmation["reply_parameters"]["message_id"], 10)
-        self.assertIn(f"tg://user?id={PARENT}", confirmation["text"])
+        self.assertIn(f'<a href="tg://user?id={MOTHER}">мама</a>', confirmation["text"])
         self.assertIn("07.12 — + (40 ₽ в итог недели)\n08.12 — −", confirmation["text"])
         sent = set(self.sent)
-        await self.message(10, "Пн +, Вт -")
+        await self.message(10, "Пн +, Вт -", user=MOTHER)
         await self.service.tick()
         self.assertEqual(set(self.sent), sent)
 

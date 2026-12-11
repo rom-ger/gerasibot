@@ -76,8 +76,9 @@ class Chores:
         self.chat_id = config.family_chat_id
         self.child_id = config.chores_child_id
         self.child = _mention(self.child_id, config.child_name)
+        parent_labels = {1: "родитель"} if len(config.admin_ids) == 1 else {1: "папа", 2: "мама"}
         parent_mentions = {
-            user: _mention(user, f"родитель {number}" if len(config.admin_ids) > 1 else "родитель")
+            user: _mention(user, parent_labels.get(number, f"родитель {number}"))
             for number, user in enumerate(sorted(config.admin_ids), 1)
         }
         self.parents = ", ".join(parent_mentions.values())
