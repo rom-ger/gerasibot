@@ -126,11 +126,31 @@ class ChoreState:
                        ON CONFLICT(day) DO UPDATE SET grade=excluded.grade""",
                     grades.items(),
                 )
-                self.db.execute(
-                    """INSERT INTO publications(kind, period, status, body)
-                       VALUES ('grade', ?, 'retry', ?)""",
-                    (event, json.dumps({"text": text, "reply_to": reply_to}, ensure_ascii=False)),
-                )
+                self._queue_grade_notice(event, text, reply_to)
+
+    def ungraded_checklists(self, before):
+        return self.db.execute(
+            """SELECT period, message_id, body FROM publications
+               WHERE kind='list' AND message_id IS NOT NULL AND period<?
+                 AND NOT EXISTS (SELECT 1 FROM grades WHERE day=publications.period)
+               ORDER BY period""",
+            (before,),
+        ).fetchall()
+
+    def auto_grade(self, day, grade, *, text, reply_to):
+        with self.db:
+            inserted = self.db.execute(
+                "INSERT OR IGNORE INTO grades(day, grade) VALUES (?, ?)", (day, grade)
+            ).rowcount
+            if inserted:
+                self._queue_grade_notice(f"auto:{day}", text, reply_to)
+
+    def _queue_grade_notice(self, event, text, reply_to):
+        self.db.execute(
+            """INSERT INTO publications(kind, period, status, body)
+               VALUES ('grade', ?, 'retry', ?)""",
+            (event, json.dumps({"text": text, "reply_to": reply_to}, ensure_ascii=False)),
+        )
 
     def grade_notices(self, now):
         return self.db.execute(

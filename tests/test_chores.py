@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 from gerasibot.bot import run_bot
+from gerasibot.chore_rules import Chore
 from gerasibot.chores import Chores
 from gerasibot.config import Config, UserError
 
@@ -201,6 +202,62 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.service.tick()
         self.assertEqual(self.publication("weekly", MONDAY), weekly)
         self.assertIn("Всего 40 ₽", self.sent[weekly]["text"])
+
+    async def test_midnight_grades_completed_sunday_and_updates_weekly_total(self):
+        self.set_time(SUNDAY, "23:59")
+        await self.service.tick()
+        checklist = self.publication("list", SUNDAY)
+        for item in ("read", "verse", "pray", "care", "stretch"):
+            self.service.state.mark(SUNDAY, item)
+        await self.service.tick()
+        weekly = self.publication("weekly", MONDAY)
+        self.assertIn("предварительный итог недели", self.sent[weekly]["text"])
+        self.assertEqual(self.service.state.grades(SUNDAY, SUNDAY), {})
+
+        self.set_time("2026-12-14", "00:00")
+        self.restart()
+        await self.service.tick()
+        self.assertEqual(self.service.state.grades(SUNDAY, SUNDAY), {SUNDAY: "+"})
+        confirmation = self.sent[self.publication("grade", f"auto:{SUNDAY}")]
+        self.assertIn("автоматическая оценка за 13.12 — +", confirmation["text"])
+        self.assertEqual(confirmation["reply_parameters"]["message_id"], checklist)
+        self.assertEqual(self.publication("weekly", MONDAY), weekly)
+        self.assertNotIn("предварительный", self.sent[weekly]["text"])
+        self.assertIn("Всего 240 ₽", self.sent[weekly]["text"])
+
+        await self.message(10, "Вс -", reply=weekly)
+        await self.service.tick()
+        self.assertEqual(self.service.state.grades(SUNDAY, SUNDAY), {SUNDAY: "-"})
+        self.assertIn("Всего 200 ₽", self.sent[weekly]["text"])
+
+    async def test_catchup_grades_only_missing_scores_for_published_checklists(self):
+        await self.service.tick()
+        tuesday = "2026-12-08"
+        self.set_time(tuesday, "20:00")
+        await self.service.tick()
+        self.assertTrue(await self.message(10, "Вт +"))
+        thursday = "2026-12-10"
+        self.set_time(thursday, "06:00")
+        self.restart()
+        await self.service.tick()
+
+        self.assertEqual(self.service.state.grades(MONDAY, thursday), {MONDAY: "-", tuesday: "+"})
+        confirmation = self.sent[self.publication("grade", f"auto:{MONDAY}")]
+        self.assertIn("автоматическая оценка за 07.12 — −", confirmation["text"])
+        sent = dict(self.sent)
+        await self.service.tick()
+        self.assertEqual(self.sent, sent)
+
+    async def test_catchup_grades_an_older_week_using_the_original_checklist(self):
+        old_checklist = [("Утром", [Chore("read", "Почитать Библию", "Почитать Библию")])]
+        with patch("gerasibot.chores.checklist", return_value=old_checklist):
+            await self.service.tick()
+            self.service.state.mark(MONDAY, "read")
+            await self.service.tick()
+        self.set_time("2026-12-28", "06:00")
+        self.restart()
+        await self.service.tick()
+        self.assertEqual(self.service.state.grades(MONDAY, MONDAY), {MONDAY: "+"})
 
     async def test_confirmation_for_text_grades_retries_after_restart_without_duplicates(self):
         tuesday = "2026-12-08"

@@ -261,13 +261,14 @@ class Chores:
 
     async def tick(self):
         now = self.now()
+        day = now.date()
+        self._grade_finished_days(day)
         for notice in self.state.grade_notices(now.timestamp()):
             body = json.loads(notice["body"])
             await self._publish(
                 "grade", notice["period"], body["text"], reply_to=body["reply_to"], once=True
             )
         await self._announce_photos(now.timestamp())
-        day = now.date()
         period = day.isoformat()
         dirty = self.state.dirty_checklists()
         if now.time() >= self.config.chores_morning_time and period not in dirty:
@@ -310,6 +311,36 @@ class Chores:
         self.state.discard_expired_photo_sources(first_photo_day)
         for photo in self.state.photo_notices(first_photo_day):
             await self._publish_photo_notice(photo)
+
+    def _grade_finished_days(self, today):
+        for record in self.state.ungraded_checklists(today.isoformat()):
+            period = record["period"]
+            day = date.fromisoformat(period)
+            if self._checklist_completed(record, day):
+                grade = "+"
+                result = f"+. Все дела отмечены. В итог недели добавится {DAILY_GRADE_REWARD} ₽."
+            else:
+                grade = "-"
+                result = "−. Остались дела без отметки."
+            self.state.auto_grade(
+                period,
+                grade,
+                text=f"{self.child}, автоматическая оценка за {day:%d.%m} — {result}",
+                reply_to=record["message_id"],
+            )
+
+    def _checklist_completed(self, record, day):
+        # Use the tasks that were sent, even if the checklist rules have since changed.
+        body = json.loads(record["body"]) if record["body"] else {}
+        keyboard = body.get("reply_markup", {}).get("inline_keyboard", [])
+        prefix = f"ch:mark:{day.isoformat()}:"
+        tasks = {
+            button["callback_data"].removeprefix(prefix)
+            for row in keyboard
+            for button in row
+            if button.get("callback_data", "").startswith(prefix)
+        }
+        return tasks <= self.state.marks(day.isoformat()) if tasks else not self._remaining(day)
 
     async def _announce_photos(self, now):
         for photo in self.state.photos_to_start(now):
@@ -379,8 +410,10 @@ class Chores:
             f"{name} {display.get(grades.get((monday + index * DAY).isoformat()), '—')}"
             for index, name in enumerate(WEEKDAYS)
         )
+        sunday_pending = self.now().date() == sunday and sunday.isoformat() not in grades
+        title = "предварительный итог недели" if sunday_pending else "итог недели"
         text = (
-            f"{self.child}, итог недели <b>{monday:%d.%m}–{sunday:%d.%m}</b>\n\n{days}\n"
+            f"{self.child}, {title} <b>{monday:%d.%m}–{sunday:%d.%m}</b>\n\n{days}\n"
             f"{plus} × {DAILY_GRADE_REWARD} ₽ = {reward} ₽\nБонус за поведение — {bonus} ₽\n"
             f"<b>Всего {reward + bonus} ₽</b>"
         )
