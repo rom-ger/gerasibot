@@ -151,6 +151,10 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.set_time(saturday, "08:10")
         await self.service.tick()
         message_id = self.publication("list", saturday)
+        self.assertIn(
+            "⬜ Умыться, почистить зубы и причесаться, нанести эмолент 📷",
+            self.sent[message_id]["text"].splitlines(),
+        )
         button = {"text": "⬜ Протереть все краны", "callback_data": f"ch:mark:{saturday}:faucets"}
         self.assertIn([button], self.sent[message_id]["reply_markup"]["inline_keyboard"])
         await self.click(message_id, f"mark:{saturday}:faucets", "wipe-faucets")
@@ -166,9 +170,11 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.restart()
         await self.service.tick()
         today = self.sent[self.publication("list", SUNDAY)]["text"]
-        self.assertIn("Умыться, почистить зубы и причесаться", today)
+        self.assertIn(
+            "⬜ Умыться, почистить зубы и причесаться, нанести эмолент 📷", today.splitlines()
+        )
+        self.assertNotIn("⬜ Нанести эмолент", today.splitlines())
         for excluded in (
-            "эмолент",
             "Интерактивы",
             "домашку",
             "комнате",

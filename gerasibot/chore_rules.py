@@ -51,9 +51,7 @@ class Chore:
 def checklist(day: date, assignment: str = "") -> list[tuple[str, list[Chore]]]:
     weekday = day.weekday()
     schoolday = weekday < 5
-    care = "Умыться, почистить зубы и причесаться"
-    if schoolday:
-        care += ", нанести эмолент"
+    care = "Умыться, почистить зубы и причесаться, нанести эмолент"
     sections = [
         (
             "Утром до уроков" if schoolday else "Утром",
