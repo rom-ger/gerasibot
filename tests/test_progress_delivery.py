@@ -198,6 +198,10 @@ class ProgressDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_scheduled_homework_with_all_answers_marks_interactives_once(self):
         moment = NOON.replace(hour=17, minute=30)
         service = self.make_progress(moment=moment)
+        message_ids = iter(range(10, 100))
+        self.telegram.call.side_effect = lambda method, params: (
+            {"message_id": next(message_ids)} if method == "sendMessage" else True
+        )
         value = progress_value("homework")
         for task in value["lessons"][0]["extra"]:
             task["status"] = "incorrect"
@@ -216,6 +220,7 @@ class ProgressDeliveryTests(unittest.IsolatedAsyncioTestCase):
             try:
                 service.on_homework_complete = chores.mark_interactives
                 await chores.tick()
+                card = chores.state.publication("task", f"{day}:interactive")
                 await service.request("homework")
                 self.assertEqual(chores.state.marks(day), set())
                 await process_progress_once(
@@ -226,7 +231,7 @@ class ProgressDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 await chores.tick()
                 method, params = self.telegram.call.call_args.args
                 self.assertEqual(method, "editMessageText")
-                self.assertEqual(params["message_id"], 10)
+                self.assertEqual(params["message_id"], card["message_id"])
                 self.assertIn("✅ Сделать интерактивы", params["text"])
                 await service.request("homework", manual=False)
                 self.assertEqual(chores.state.day(day)["revision"], revision)

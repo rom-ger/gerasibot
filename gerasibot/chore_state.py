@@ -131,11 +131,21 @@ class ChoreState:
     def ungraded_checklists(self, before):
         return self.db.execute(
             """SELECT period, message_id, body FROM publications
-               WHERE kind='list' AND message_id IS NOT NULL AND period<?
+               WHERE kind='list' AND period<?
                  AND NOT EXISTS (SELECT 1 FROM grades WHERE day=publications.period)
                ORDER BY period""",
             (before,),
         ).fetchall()
+
+    def published_tasks(self, day):
+        return {
+            row["period"].split(":", 1)[1]
+            for row in self.db.execute(
+                "SELECT period FROM publications WHERE kind='task' AND period LIKE ? "
+                "AND message_id IS NOT NULL",
+                (day + ":%",),
+            )
+        }
 
     def auto_grade(self, day, grade, *, text, reply_to):
         with self.db:
@@ -174,12 +184,12 @@ class ChoreState:
     def has_bonus(self, week):
         return not self.db.execute("SELECT 1 FROM no_bonus WHERE week=?", (week,)).fetchone()
 
-    def enqueue_photo(self, message_id, day, file_id, unique_id, sender_id):
+    def enqueue_photo(self, message_id, day, file_id, unique_id, sender_id, *, item=None):
         with self.db:
             self.db.execute(
-                """INSERT OR IGNORE INTO photos(id, day, file_id, unique_id, sender_id)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (message_id, day, file_id, unique_id, sender_id),
+                """INSERT OR IGNORE INTO photos(id, day, file_id, unique_id, sender_id, item)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (message_id, day, file_id, unique_id, sender_id, item),
             )
 
     def photos_to_start(self, now):

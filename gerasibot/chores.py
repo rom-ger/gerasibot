@@ -131,11 +131,23 @@ class Chores:
             action = callback.get("data", "")
             if not isinstance(action, str) or not action.startswith("ch:"):
                 return False
-            answer = self._callback(user, message, action.removeprefix("ch:"), callback["id"])
+            action = action.removeprefix("ch:")
+            answer = self._callback(user, message, action, callback["id"])
             self.changed.set()
-            await self.telegram.call(
-                "answerCallbackQuery", {"callback_query_id": callback["id"], "text": answer}
-            )
+            params = {"callback_query_id": callback["id"]}
+            if answer is not None:
+                params["text"] = answer
+            await self.telegram.call("answerCallbackQuery", params)
+            if answer is None:
+                _, period, item = action.split(":")
+                await self._publish(
+                    "task-photo",
+                    f"{period}:{item}:{user}:{callback['id']}",
+                    f"{self.family_mentions[user]}, прикрепи фото для дела «{PHOTO_LABELS[item]}».",
+                    reply_to=message["message_id"],
+                    force_reply=True,
+                    once=True,
+                )
             return True
         message_id, sent_at = message.get("message_id"), message.get("date")
         if type(message_id) is not int or type(sent_at) is not int:
@@ -143,22 +155,36 @@ class Chores:
         day = datetime.fromtimestamp(sent_at, self.zone).date()
         if day < self.first_day or not self.now().date() - DAY <= day <= self.now().date():
             return False
-        caption = message.get("caption") or ""
-        if (
-            user in self.family_mentions
-            and isinstance(caption, str)
-            and caption.strip() in {"Дело", "дело"}
-        ):
+        if user in self.family_mentions and message.get("photo"):
+            item = self._reply_photo_item(message, user, day)
+            caption = message.get("caption") or ""
             photo = _largest_photo(message)
-            if photo:
+            if photo and (item or isinstance(caption, str) and caption.strip() in {"Дело", "дело"}):
                 self.state.enqueue_photo(
-                    message_id, day.isoformat(), photo["file_id"], photo.get("file_unique_id"), user
+                    message_id,
+                    day.isoformat(),
+                    photo["file_id"],
+                    photo.get("file_unique_id"),
+                    user,
+                    item=item,
                 )
                 self.changed.set()
                 return True
         if user in self.config.admin_ids and isinstance(message.get("text"), str):
             return self._parent_text(user, message, day)
         return False
+
+    def _reply_photo_item(self, message, user, day):
+        reply = message.get("reply_to_message") or {}
+        record = self.state.by_message(reply.get("message_id"))
+        if record is None or record["kind"] not in {"task", "task-photo"}:
+            return None
+        period, item, *prompt = record["period"].split(":")
+        if prompt and prompt[0] != str(user):
+            return None
+        if period == day.isoformat() and item in photo_targets(day):
+            return item
+        return None
 
     def _message_matches(self, message, kind, period):
         message_id = message.get("message_id")
@@ -199,7 +225,7 @@ class Chores:
                 user, {period: item}, f"callback:{callback_id}", message["message_id"]
             )
             return f"Итог дня {item} записан."
-        if kind != "mark" or day != today or not self._message_matches(message, "list", period):
+        if kind != "mark" or day != today:
             return "Открой список на сегодня."
         chore = next(
             (chore for _, section in checklist(day) for chore in section if chore.key == item),
@@ -207,10 +233,13 @@ class Chores:
         )
         if chore is None:
             return "Этого дела сегодня нет в списке."
+        is_card = self._message_matches(message, "task", f"{period}:{item}")
+        if not is_card and not self._message_matches(message, "list", period):
+            return "Открой список на сегодня."
         if chore.photo_required:
             if item in self.state.marks(period):
                 return "Это дело уже подтверждено фото."
-            return "Пришли фото в семейный чат с подписью «Дело»."
+            return None if is_card else "Пришли фото в семейный чат с подписью «Дело»."
         self.state.toggle(period, item, f"callback:{callback_id}")
         return "Список обновится."
 
@@ -228,8 +257,9 @@ class Chores:
         reply_id = message.get("reply_to_message", {}).get("message_id")
         record = self.state.by_message(reply_id)
         day = sent_day
-        if record and record["kind"] in {"list", "parents", "weekly"}:
-            day = date.fromisoformat(record["period"])
+        day_replies = {"list", "task", "parents"}
+        if record and record["kind"] in day_replies | {"weekly"}:
+            day = date.fromisoformat(record["period"].split(":", 1)[0])
         today = self.now().date()
         week = _monday(day)
         if not _monday(today) - WEEK <= week <= _monday(today):
@@ -250,7 +280,7 @@ class Chores:
                 target = day
                 if match[1]:
                     target = week + timedelta(days=WEEKDAYS.index(match[1].capitalize()))
-                elif not record or record["kind"] not in {"list", "parents"}:
+                elif not record or record["kind"] not in day_replies:
                     return False
                 if not _monday(today) - WEEK <= target <= today:
                     return False
@@ -316,7 +346,10 @@ class Chores:
         for record in self.state.ungraded_checklists(today.isoformat()):
             period = record["period"]
             day = date.fromisoformat(period)
-            if self._checklist_completed(record, day):
+            tasks = self._legacy_task_keys(record, period) or self.state.published_tasks(period)
+            if not tasks:
+                continue
+            if tasks <= self.state.marks(period):
                 grade = "+"
                 result = f"+. Все дела отмечены. В итог недели добавится {DAILY_GRADE_REWARD} ₽."
             else:
@@ -329,18 +362,16 @@ class Chores:
                 reply_to=record["message_id"],
             )
 
-    def _checklist_completed(self, record, day):
-        # Use the tasks that were sent, even if the checklist rules have since changed.
-        body = json.loads(record["body"]) if record["body"] else {}
+    def _legacy_task_keys(self, record, period):
+        body = json.loads(record["body"]) if record and record["body"] else {}
         keyboard = body.get("reply_markup", {}).get("inline_keyboard", [])
-        prefix = f"ch:mark:{day.isoformat()}:"
-        tasks = {
+        prefix = f"ch:mark:{period}:"
+        return {
             button["callback_data"].removeprefix(prefix)
             for row in keyboard
             for button in row
             if button.get("callback_data", "").startswith(prefix)
         }
-        return tasks <= self.state.marks(day.isoformat()) if tasks else not self._remaining(day)
 
     async def _announce_photos(self, now):
         for photo in self.state.photos_to_start(now):
@@ -375,6 +406,38 @@ class Chores:
         state = self.state.day(period)
         marks = self.state.marks(period)
         sections = checklist(day, state["assignment"] if state else "")
+        if self._legacy_task_keys(self.state.publication("list", period), period):
+            await self._publish_legacy_list(day, sections, marks, state["revision"] if state else 0)
+            return
+        total = sum(len(chores) for _, chores in sections)
+        header = f"{self.child}, твои дела на {day:%d.%m}\nОтмечено {len(marks)} из {total}."
+        delivered = await self._publish("list", period, header)
+        historical = day != self.now().date()
+        published = self.state.published_tasks(period) if historical else set()
+        for title, chores in sections:
+            for chore in chores:
+                if historical and chore.key not in published:
+                    continue
+                done = chore.key in marks
+                icon = "✅" if done else "⬜"
+                text = f"<b>{title} · {day:%d.%m}</b>\n{icon} {escape(chore.label)}"
+                button = "Снять отметку" if done else "Отметить"
+                if chore.photo_required:
+                    button = "✅ Фото принято" if done else "📷 Прикрепить фото"
+                    if not done:
+                        text += "\nПрикрепи фото в ответ на это сообщение."
+                sent = await self._publish(
+                    "task",
+                    f"{period}:{chore.key}",
+                    text,
+                    [[_button(button, f"mark:{period}:{chore.key}")]],
+                )
+                delivered = delivered and sent
+        if delivered:
+            self.state.rendered(period, state["revision"] if state else 0)
+
+    async def _publish_legacy_list(self, day, sections, marks, revision):
+        period = day.isoformat()
         lines = [f"{self.child}, твои дела на {day:%d.%m}"]
         keyboard = []
         total = 0
@@ -396,7 +459,7 @@ class Chores:
             )
         )
         if await self._publish("list", period, "\n".join(lines), keyboard):
-            self.state.rendered(period, state["revision"] if state else 0)
+            self.state.rendered(period, revision)
 
     async def _publish_week(self, monday):
         period = monday.isoformat()
@@ -421,12 +484,16 @@ class Chores:
             text += "\n— означает, что оценку за день ещё не поставили."
         await self._publish("weekly", period, text)
 
-    async def _publish(self, kind, period, text, buttons=None, *, reply_to=None, once=False):
+    async def _publish(
+        self, kind, period, text, buttons=None, *, reply_to=None, once=False, force_reply=False
+    ):
         params = {
             "chat_id": self.chat_id,
             "text": text,
             "parse_mode": "HTML",
-            "reply_markup": {"inline_keyboard": buttons or []},
+            "reply_markup": {"force_reply": True, "selective": True}
+            if force_reply
+            else {"inline_keyboard": buttons or []},
         }
         body = json.dumps(params, ensure_ascii=False)
         now = self.now().timestamp()

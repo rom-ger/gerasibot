@@ -127,39 +127,47 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
     async def test_list_marks_and_assignment_survive_restart(self):
         await self.service.tick()
         message_id = self.publication("list", MONDAY)
+        prayer = self.publication("task", f"{MONDAY}:pray")
+        care = self.publication("task", f"{MONDAY}:care")
+        assignment = self.publication("task", f"{MONDAY}:mother")
+        cards = set(self.sent)
         self.assertIn("tg://user?id=321", self.sent[message_id]["text"])
-        self.assertIn("Почистить зубы".lower(), self.sent[message_id]["text"].lower())
-        self.assertIn("причесаться, нанести эмолент", self.sent[message_id]["text"])
-        self.assertFalse(await self.click(message_id, f"mark:{MONDAY}:pray", "other", chat=-123))
-        await self.click(message_id, f"mark:{MONDAY}:pray", "prayer")
-        await self.click(message_id, f"mark:{MONDAY}:care", "photo-only")
-        self.assertTrue(await self.message(10, "Дело мамы: Вынести мусор", reply=message_id))
+        self.assertIn("почистить зубы", self.sent[care]["text"])
+        self.assertIn("причесаться, нанести эмолент", self.sent[care]["text"])
+        self.assertFalse(await self.click(prayer, f"mark:{MONDAY}:pray", "other", chat=-123))
+        await self.click(care, f"mark:{MONDAY}:pray", "wrong-task")
+        self.assertEqual(self.service.state.marks(MONDAY), set())
+        await self.click(prayer, f"mark:{MONDAY}:pray", "prayer")
+        self.assertTrue(await self.message(10, "Дело мамы: Вынести мусор", reply=assignment))
         self.restart()
-        await self.click(message_id, f"mark:{MONDAY}:pray", "prayer")
+        await self.click(prayer, f"mark:{MONDAY}:pray", "prayer")
         await self.service.tick()
-        self.assertEqual(list(self.sent), [message_id])
-        self.assertIn("✅ Помолиться", self.sent[message_id]["text"])
-        self.assertIn(
-            "⬜ Умыться, почистить зубы и причесаться, нанести эмолент 📷",
-            self.sent[message_id]["text"],
+        self.assertEqual(set(self.sent), cards)
+        self.assertIn("✅ Помолиться", self.sent[prayer]["text"])
+        self.assertIn("Отмечено 1 из", self.sent[message_id]["text"])
+        self.assertIn("Вынести мусор", self.sent[assignment]["text"])
+        self.assertEqual(
+            self.sent[assignment]["reply_markup"]["inline_keyboard"][0][0]["text"],
+            "Отметить",
         )
-        self.assertIn("Вынести мусор", self.sent[message_id]["text"])
-        self.assertIn("⬜ Протереть все краны", self.sent[message_id]["text"].splitlines())
 
     async def test_faucets_can_be_marked_without_photo_on_saturday(self):
         saturday = "2026-12-12"
         self.set_time(saturday, "08:10")
         await self.service.tick()
-        message_id = self.publication("list", saturday)
+        message_id = self.publication("task", f"{saturday}:faucets")
         self.assertIn(
-            "⬜ Умыться, почистить зубы и причесаться, нанести эмолент 📷",
-            self.sent[message_id]["text"].splitlines(),
+            "⬜ Умыться, почистить зубы и причесаться, нанести эмолент",
+            self.sent[self.publication("task", f"{saturday}:care")]["text"].splitlines(),
         )
-        button = {"text": "⬜ Протереть все краны", "callback_data": f"ch:mark:{saturday}:faucets"}
+        button = {"text": "Отметить", "callback_data": f"ch:mark:{saturday}:faucets"}
         self.assertIn([button], self.sent[message_id]["reply_markup"]["inline_keyboard"])
         await self.click(message_id, f"mark:{saturday}:faucets", "wipe-faucets")
         await self.service.tick()
         self.assertIn("✅ Протереть все краны", self.sent[message_id]["text"].splitlines())
+        self.assertEqual(
+            self.sent[message_id]["reply_markup"]["inline_keyboard"][0][0]["text"], "Снять отметку"
+        )
 
     async def test_weekend_and_catchup_send_only_current_reminder_then_weekly_total(self):
         await self.service.tick()
@@ -169,9 +177,12 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.set_time(SUNDAY, "20:10")
         self.restart()
         await self.service.tick()
-        today = self.sent[self.publication("list", SUNDAY)]["text"]
+        tasks = self.service.state.published_tasks(SUNDAY)
+        today = "\n".join(
+            self.sent[self.publication("task", f"{SUNDAY}:{key}")]["text"] for key in tasks
+        )
         self.assertIn(
-            "⬜ Умыться, почистить зубы и причесаться, нанести эмолент 📷", today.splitlines()
+            "⬜ Умыться, почистить зубы и причесаться, нанести эмолент", today.splitlines()
         )
         self.assertNotIn("⬜ Нанести эмолент", today.splitlines())
         for excluded in (
@@ -265,6 +276,16 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.service.tick()
         self.assertEqual(self.service.state.grades(MONDAY, MONDAY), {MONDAY: "+"})
 
+    async def test_issued_legacy_list_stays_usable_until_end_of_day(self):
+        sections = [("Утром", [Chore("pray", "Помолиться", "Помолиться")])]
+        await self.service._publish_legacy_list(self.moment.date(), sections, set(), 0)
+        message_id = self.publication("list", MONDAY)
+        self.restart()
+        await self.click(message_id, f"mark:{MONDAY}:pray", "legacy-prayer")
+        await self.service.tick()
+        self.assertIn("✅ Помолиться", self.sent[message_id]["text"])
+        self.assertEqual(set(self.sent), {message_id})
+
     async def test_confirmation_for_text_grades_retries_after_restart_without_duplicates(self):
         tuesday = "2026-12-08"
         self.set_time(tuesday, "09:00")
@@ -293,6 +314,34 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.message(10, "Пн +, Вт -", user=MOTHER)
         await self.service.tick()
         self.assertEqual(set(self.sent), sent)
+
+    async def test_photo_button_opens_targeted_reply_and_updates_the_card(self):
+        await self.service.tick()
+        card = self.publication("task", f"{MONDAY}:care")
+        button = self.sent[card]["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(button["text"], "📷 Прикрепить фото")
+        await self.click(card, f"mark:{MONDAY}:care", "attach", user=PARENT)
+        prompt = self.publication("task-photo", f"{MONDAY}:care:{PARENT}:attach")
+        self.assertEqual(
+            self.sent[prompt]["reply_markup"], {"force_reply": True, "selective": True}
+        )
+        self.assertEqual(self.sent[prompt]["reply_parameters"]["message_id"], card)
+        self.assertEqual(self.service.state.marks(MONDAY), set())
+
+        self.restart()
+        self.assertFalse(await self.message(10, "", user=CHILD, photo="other", reply=prompt))
+        self.assertTrue(await self.message(11, "", photo="care-image", reply=prompt))
+        await self.service.tick()
+        self.service.work.mkdir()
+        self.inspect.return_value = result("care")
+        await self.service._review_photo(self.service.state.next_photo())
+        self.assertEqual(self.inspect.await_args.kwargs, {"target": "care"})
+        await self.service.tick()
+        self.assertIn("✅ Умыться", self.sent[card]["text"])
+        self.assertEqual(
+            self.sent[card]["reply_markup"]["inline_keyboard"][0][0]["text"], "✅ Фото принято"
+        )
+        self.assertEqual(self.service.state.marks(MONDAY), {"care"})
 
     async def test_only_selected_group_photos_are_reviewed_and_duplicate_cannot_clear_two(self):
         self.assertFalse(await self.message(11, "другое", user=CHILD, photo="image-a"))
@@ -397,7 +446,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         confirmation = self.publication("photo-result", "11")
         self.assertIn(f"tg://user?id={PARENT}", self.sent[confirmation]["text"])
         self.assertIn("дело отмечено — утренний уход", self.sent[confirmation]["text"])
-        self.assertIn("✅ Умыться", self.sent[self.publication("list", MONDAY)]["text"])
+        self.assertIn("✅ Умыться", self.sent[self.publication("task", f"{MONDAY}:care")]["text"])
         self.assertIsNone(self.service.state.photo(11)["file_id"])
 
     async def test_legacy_question_rechecks_original_photo_without_marking_if_it_fails(self):
@@ -433,21 +482,24 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
     async def test_uncertain_send_is_not_repeated_and_can_recover_from_its_callback(self):
         async def uncertain(method, params):
             result = await self.telegram_call(method, params)
-            if method == "sendMessage":
+            if method == "sendMessage" and "⬜ Помолиться" in params["text"]:
                 raise UserError("TELEGRAM_NETWORK", "timeout")
             return result
 
         self.telegram.call.side_effect = uncertain
         with self.assertLogs("gerasibot.chores", level="WARNING"):
             await self.service.tick()
+        cards = set(self.sent)
         self.restart()
         self.telegram.call.side_effect = self.telegram_call
         await self.service.tick()
-        self.assertEqual(len(self.sent), 1)
-        message_id = next(iter(self.sent))
+        self.assertEqual(set(self.sent), cards)
+        message_id = next(
+            key for key, params in self.sent.items() if "⬜ Помолиться" in params["text"]
+        )
         await self.click(message_id, f"mark:{MONDAY}:pray", "from-existing")
         await self.service.tick()
-        self.assertEqual(self.publication("list", MONDAY), message_id)
+        self.assertEqual(self.publication("task", f"{MONDAY}:pray"), message_id)
         self.assertIn("✅ Помолиться", self.sent[message_id]["text"])
 
     async def test_explicit_rate_limit_retries_but_late_18_hour_reminder_is_skipped(self):
@@ -542,7 +594,5 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Начинаю проверку", replies[0]["text"])
         self.assertIn("дело отмечено — выписать стих", replies[1]["text"])
         self.assertTrue(
-            any(
-                "✅ Выписать стих из Библии 📷" in message["text"] for message in self.sent.values()
-            )
+            any("✅ Выписать стих из Библии" in message["text"] for message in self.sent.values())
         )
