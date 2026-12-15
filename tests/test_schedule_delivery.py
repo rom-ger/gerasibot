@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 from zoneinfo import ZoneInfo
 
 from test_schedule import CONFIG, SCHEDULE
@@ -179,6 +179,23 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sent[0]["chat_id"], CONFIG.family_chat_id)
             self.assertIn("Математика", sent[0]["text"])
             self.assertNotIn("reply_markup", sent[0])
+            self.assertEqual(
+                [
+                    item
+                    for item in self.telegram.call.await_args_list
+                    if item.args[0] == "pinChatMessage"
+                ],
+                [
+                    call(
+                        "pinChatMessage",
+                        {
+                            "chat_id": CONFIG.family_chat_id,
+                            "message_id": 10,
+                            "disable_notification": True,
+                        },
+                    )
+                ],
+            )
             private = [
                 call.args[1]
                 for call in self.telegram.call.call_args_list
@@ -293,7 +310,25 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(states, ["2026-12-04.json"])
             receipt = await asyncio.to_thread((inbox / "2026-12-04.json").read_text)
             self.assertEqual(json.loads(receipt)["status"], "sent")
-            self.telegram.call.assert_awaited_once()
+            self.assertEqual(
+                [item.args[0] for item in self.telegram.call.await_args_list],
+                ["sendMessage", "pinChatMessage"],
+            )
+            self.assertEqual(self.telegram.call.await_args.args[1]["message_id"], 10)
+
+    async def test_daily_schedule_is_sent_even_when_pinning_fails(self):
+        publisher = self.make_publisher()
+        self.telegram.call.side_effect = [
+            {"message_id": 10},
+            UserError("TELEGRAM_400", "Недостаточно прав."),
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            inbox = Path(temp)
+            with self.assertLogs("gerasibot.telegram", level="WARNING"):
+                await process_daily_once(CONFIG, publisher, state_dir=inbox, now=MORNING)
+            receipt = await asyncio.to_thread((inbox / "2026-12-04.json").read_text)
+            self.assertEqual(json.loads(receipt)["status"], "sent")
+        self.assertEqual(self.telegram.call.await_count, 2)
 
     async def test_uncertain_telegram_delivery_is_not_retried_automatically(self):
         publisher = AsyncMock()
@@ -351,7 +386,10 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
             completed.set()
             await asyncio.gather(manual, daily)
             self.inspect.assert_awaited_once()
-            self.telegram.call.assert_awaited_once()
+            self.assertEqual(
+                [item.args[0] for item in self.telegram.call.await_args_list],
+                ["sendMessage", "pinChatMessage"],
+            )
 
     async def test_python_loop_starts_at_nine_without_external_requests(self):
         moment = MORNING - timedelta(seconds=7)

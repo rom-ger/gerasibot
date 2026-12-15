@@ -27,6 +27,7 @@ from .chore_state import ChoreState
 from .config import ROOT, Config, UserError
 from .cookie_bridge import _private_directory
 from .photo_review import review_images
+from .telegram import pin_message
 
 logger = logging.getLogger(__name__)
 REMIND_CHILD = time(18)
@@ -484,6 +485,17 @@ class Chores:
             text += "\n— означает, что оценку за день ещё не поставили."
         await self._publish("weekly", period, text)
 
+    async def _unpin_previous_lists(self):
+        for message_id in self.state.checklist_pins(self.bot_id):
+            try:
+                await self.telegram.call(
+                    "unpinChatMessage", {"chat_id": self.chat_id, "message_id": message_id}
+                )
+            except UserError as error:
+                logger.warning("Не удалось открепить список дел %s (%s).", message_id, error.code)
+            else:
+                self.state.remove_checklist_pin(self.bot_id, message_id)
+
     async def _publish(
         self, kind, period, text, buttons=None, *, reply_to=None, once=False, force_reply=False
     ):
@@ -506,6 +518,8 @@ class Chores:
             return await self._edit(kind, period, record["message_id"], params, body, now)
         if not self.state.claim(kind, period, now):
             return False
+        if kind == "list":
+            await self._unpin_previous_lists()
         if reply_to is not None:
             params["reply_parameters"] = {
                 "message_id": reply_to,
@@ -527,6 +541,8 @@ class Chores:
             logger.warning("Сообщение о делах %s %s: %s (%s).", kind, period, status, error.code)
             return False
         self.state.delivery(kind, period, "sent", message_id=message_id, body=body)
+        if kind == "list" and await pin_message(self.telegram, self.chat_id, message_id):
+            self.state.save_checklist_pin(self.bot_id, message_id)
         return True
 
     async def _edit(self, kind, period, message_id, params, body, now):

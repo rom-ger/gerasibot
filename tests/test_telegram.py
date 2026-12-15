@@ -88,6 +88,23 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(error.exception.code, "TELEGRAM_429")
             self.assertEqual(error.exception.retry_after, 7)
 
+    async def test_unpin_treats_a_missing_message_as_already_removed(self):
+        transport = httpx.MockTransport(
+            lambda _request: httpx.Response(
+                400,
+                json={
+                    "ok": False,
+                    "error_code": 400,
+                    "description": "Bad Request: message to unpin not found",
+                },
+            )
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            telegram = Telegram("123:test", client)
+            self.assertTrue(
+                await telegram.call("unpinChatMessage", {"chat_id": -100123456, "message_id": 10})
+            )
+
     async def test_arbitrary_text_only_shows_menu(self):
         telegram = AsyncMock()
         publisher = AsyncMock()

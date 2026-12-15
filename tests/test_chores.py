@@ -4,7 +4,7 @@ import unittest
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from gerasibot.bot import run_bot
 from gerasibot.chore_rules import Chore
@@ -123,6 +123,68 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
 
     def publication(self, kind, day):
         return self.service.state.publication(kind, day)["message_id"]
+
+    async def test_only_the_list_header_is_pinned_and_replaced_after_restart(self):
+        # A pre-existing checklist can have a manual pin despite no recorded bot pin.
+        old_manual = "2026-12-06"
+        self.service.state.claim("list", old_manual, 0)
+        self.service.state.delivery("list", old_manual, "sent", message_id=42)
+        self.service.state.save_checklist_pin(BOT + 1, 43)
+
+        await self.service.tick()
+        previous = self.publication("list", MONDAY)
+        self.assertEqual(
+            self.telegram.call.await_args_list[0], call("sendMessage", self.sent[previous])
+        )
+        self.assertEqual(
+            self.telegram.call.await_args_list[1],
+            call(
+                "pinChatMessage",
+                {"chat_id": CHAT, "message_id": previous, "disable_notification": True},
+            ),
+        )
+        self.telegram.call.reset_mock()
+        self.restart()
+        await self.service.tick()
+        self.telegram.call.assert_not_awaited()
+
+        following_day = "2026-12-08"
+        self.set_time(following_day, "08:00")
+        await self.service.tick()
+        current = self.publication("list", following_day)
+        list_delivery = self.telegram.call.await_args_list.index(
+            call("sendMessage", self.sent[current])
+        )
+        self.assertEqual(
+            self.telegram.call.await_args_list[list_delivery - 1 : list_delivery + 2],
+            [
+                call("unpinChatMessage", {"chat_id": CHAT, "message_id": previous}),
+                call("sendMessage", self.sent[current]),
+                call(
+                    "pinChatMessage",
+                    {"chat_id": CHAT, "message_id": current, "disable_notification": True},
+                ),
+            ],
+        )
+        unpinned = [
+            args[1]["message_id"]
+            for args, _ in self.telegram.call.await_args_list
+            if args[0] == "unpinChatMessage"
+        ]
+        self.assertEqual(unpinned, [previous])
+        self.assertEqual(self.service.state.checklist_pins(BOT), [current])
+
+    async def test_failed_pin_is_not_recorded_and_checklist_cards_still_send(self):
+        async def reject_pin(method, params):
+            if method == "pinChatMessage":
+                raise UserError("TELEGRAM_400", "Недостаточно прав.")
+            return await self.telegram_call(method, params)
+
+        self.telegram.call.side_effect = reject_pin
+        with self.assertLogs("gerasibot.telegram", level="WARNING"):
+            await self.service.tick()
+        self.assertEqual(self.service.state.checklist_pins(BOT), [])
+        self.assertTrue(self.service.state.published_tasks(MONDAY))
 
     async def test_list_marks_and_assignment_survive_restart(self):
         await self.service.tick()

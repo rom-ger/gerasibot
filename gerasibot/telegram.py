@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import re
 import time
@@ -9,6 +10,8 @@ from pathlib import Path
 import httpx
 
 from .config import UserError
+
+logger = logging.getLogger(__name__)
 
 
 class Telegram:
@@ -27,14 +30,17 @@ class Telegram:
             if not isinstance(body, dict):
                 raise ValueError("Invalid Telegram response")
             if not body.get("ok"):
-                if (
-                    method == "editMessageText"
-                    and body.get("error_code") == 400
-                    and str(body.get("description", "")).startswith(
-                        "Bad Request: message is not modified"
-                    )
-                ):
-                    return True
+                if body.get("error_code") == 400:
+                    description = str(body.get("description", "")).lower()
+                    if method == "editMessageText" and description.startswith(
+                        "bad request: message is not modified"
+                    ):
+                        return True
+                    if (
+                        method == "unpinChatMessage"
+                        and description == "bad request: message to unpin not found"
+                    ):
+                        return True
                 raise UserError(
                     f"TELEGRAM_{body.get('error_code', response.status_code)}",
                     "Telegram отклонил запрос.",
@@ -88,6 +94,23 @@ class Telegram:
         except BaseException:
             await asyncio.to_thread(destination.unlink, missing_ok=True)
             raise
+
+
+async def pin_message(telegram: Telegram, chat_id: int, message_id: int | None) -> bool:
+    if type(message_id) is not int or message_id <= 0:
+        logger.warning("Не удалось закрепить сообщение: Telegram не вернул ID сообщения.")
+        return False
+    try:
+        await telegram.call(
+            "pinChatMessage",
+            {"chat_id": chat_id, "message_id": message_id, "disable_notification": True},
+        )
+    except UserError as error:
+        logger.warning(
+            "Не удалось закрепить сообщение %s в чате %s (%s).", message_id, chat_id, error.code
+        )
+        return False
+    return True
 
 
 class AccountRequests:

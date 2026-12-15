@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from .config import ROOT, Config, UserError
 from .day_schedule import DayScheduleStore, classwork_due, require_weekday
 from .schedule import filter_schedule, format_schedule
-from .telegram import AccountRequests, Telegram
+from .telegram import AccountRequests, Telegram, pin_message
 
 logger = logging.getLogger(__name__)
 # Reuse the old directory so existing delivery receipts still prevent duplicates.
@@ -135,6 +135,8 @@ class SchedulePublisher:
             logger.error("Неожиданная ошибка проверки расписания.")
             raise UserError("SCHEDULE_FAILED", "Внутренняя ошибка. Попробуйте позже.") from None
         logger.info("Сообщение с расписанием отправлено в семейную группу.")
+        message_id = sent.get("message_id") if isinstance(sent, dict) else None
+        await pin_message(self.telegram, self.config.family_chat_id, message_id)
         return sent
 
     async def report_error(self, user_id: int, error: Exception) -> None:

@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS publications (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS publications_message ON publications (message_id)
     WHERE message_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS checklist_pins (
+    bot_id INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY (bot_id, message_id)
+);
 """
 
 
@@ -307,6 +310,27 @@ class ChoreState:
             "SELECT * FROM publications WHERE message_id=?",
             (message_id,),
         ).fetchone()
+
+    def checklist_pins(self, bot_id: int) -> list[int]:
+        return [
+            row["message_id"]
+            for row in self.db.execute(
+                "SELECT message_id FROM checklist_pins WHERE bot_id=? ORDER BY message_id",
+                (bot_id,),
+            )
+        ]
+
+    def save_checklist_pin(self, bot_id: int, message_id: int) -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO checklist_pins VALUES (?, ?)", (bot_id, message_id)
+            )
+
+    def remove_checklist_pin(self, bot_id: int, message_id: int) -> None:
+        with self.db:
+            self.db.execute(
+                "DELETE FROM checklist_pins WHERE bot_id=? AND message_id=?", (bot_id, message_id)
+            )
 
     def claim(self, kind, period, now):
         with self.db:
