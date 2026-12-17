@@ -19,10 +19,16 @@ CREATE TABLE IF NOT EXISTS no_bonus (week TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS photos (
     id INTEGER PRIMARY KEY, day TEXT NOT NULL, file_id TEXT, unique_id TEXT,
-    digest TEXT, status TEXT NOT NULL DEFAULT 'pending', result TEXT, item TEXT, sender_id INTEGER
+    digest TEXT, status TEXT NOT NULL DEFAULT 'pending', result TEXT, item TEXT,
+    sender_id INTEGER, sent_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS photos_status ON photos (status, id);
 CREATE INDEX IF NOT EXISTS photos_day ON photos (day, status);
+CREATE TABLE IF NOT EXISTS photo_retries (
+    day TEXT NOT NULL, item TEXT NOT NULL, photo_id INTEGER NOT NULL UNIQUE,
+    starts_at INTEGER NOT NULL, ends_at INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, item)
+);
 CREATE TABLE IF NOT EXISTS publications (
     kind TEXT NOT NULL, period TEXT NOT NULL, status TEXT NOT NULL,
     message_id INTEGER, body TEXT, retry_at REAL NOT NULL DEFAULT 0,
@@ -46,11 +52,11 @@ class ChoreState:
             self.db.executescript(SCHEMA)
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
-                if not any(
-                    row["name"] == "sender_id"
-                    for row in self.db.execute("PRAGMA table_info(photos)")
-                ):
+                columns = {row["name"] for row in self.db.execute("PRAGMA table_info(photos)")}
+                if "sender_id" not in columns:
                     self.db.execute("ALTER TABLE photos ADD COLUMN sender_id INTEGER")
+                if "sent_at" not in columns:
+                    self.db.execute("ALTER TABLE photos ADD COLUMN sent_at INTEGER")
                 self.db.execute("INSERT OR IGNORE INTO days(day) VALUES (?)", (today,))
                 # A crash while sending leaves no way to know if Telegram created a message.
                 self.db.execute("UPDATE publications SET status='uncertain' WHERE status='sending'")
@@ -136,6 +142,7 @@ class ChoreState:
             """SELECT period, message_id, body FROM publications
                WHERE kind='list' AND period<?
                  AND NOT EXISTS (SELECT 1 FROM grades WHERE day=publications.period)
+                 AND NOT EXISTS (SELECT 1 FROM photos WHERE day=publications.period AND status='pending')
                ORDER BY period""",
             (before,),
         ).fetchall()
@@ -187,17 +194,55 @@ class ChoreState:
     def has_bonus(self, week):
         return not self.db.execute("SELECT 1 FROM no_bonus WHERE week=?", (week,)).fetchone()
 
-    def enqueue_photo(self, message_id, day, file_id, unique_id, sender_id, *, item=None):
+    def enqueue_photo(self, message_id, day, file_id, unique_id, sender_id, *, sent_at, item=None):
         with self.db:
-            self.db.execute(
-                """INSERT OR IGNORE INTO photos(id, day, file_id, unique_id, sender_id, item)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (message_id, day, file_id, unique_id, sender_id, item),
+            inserted = self.db.execute(
+                """INSERT OR IGNORE INTO photos(id, day, file_id, unique_id, sender_id, sent_at, item)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (message_id, day, file_id, unique_id, sender_id, sent_at, item),
+            ).rowcount
+            if inserted and item:
+                self._changed(day)
+
+    def pending_photos(self, day):
+        return self.db.execute(
+            """SELECT day, item, sent_at FROM photos
+               WHERE day=? AND status='pending' AND item IS NOT NULL ORDER BY id""",
+            (day,),
+        ).fetchall()
+
+    def photo_retries(self, day, at):
+        # A delayed Telegram update can arrive after the window has closed.
+        return {
+            row["item"]: row["ends_at"]
+            for row in self.db.execute(
+                """SELECT item, ends_at FROM photo_retries AS r
+                   WHERE day=? AND starts_at<=? AND ends_at>?
+                   AND NOT EXISTS (SELECT 1 FROM marks WHERE day=r.day AND item=r.item)""",
+                (day, at, at),
             )
+        }
+
+    def retry_for_photo(self, photo_id):
+        return self.db.execute(
+            "SELECT * FROM photo_retries WHERE photo_id=?", (photo_id,)
+        ).fetchone()
+
+    def close_photo_retries(self, now):
+        # Refresh the original checklist even when a retry crosses midnight.
+        with self.db:
+            closed = self.db.execute(
+                """UPDATE photo_retries SET closed=1
+                   WHERE closed=0 AND ends_at<=? RETURNING day""",
+                (now,),
+            ).fetchall()
+            for row in closed:
+                self._changed(row["day"])
 
     def photos_to_start(self, now):
         return self.db.execute(
-            """SELECT photos.id, photos.sender_id FROM photos LEFT JOIN publications
+            """SELECT photos.id, photos.sender_id, photos.day, photos.item, photos.sent_at
+               FROM photos LEFT JOIN publications
                ON kind='photo-start' AND period=CAST(photos.id AS TEXT)
                WHERE photos.status='pending' AND (
                    publications.status IS NULL OR
@@ -248,14 +293,22 @@ class ChoreState:
             )
         )
 
-    def save_photo_result(self, photo, digest, result, status, item=None):
+    def save_photo_result(self, photo, digest, result, status, item=None, *, retry=None):
         with self.db:
-            self.db.execute(
+            changed = self.db.execute(
                 """UPDATE photos SET status=?, result=?, digest=?, item=?,
                    file_id=CASE WHEN ?='waiting' THEN file_id ELSE NULL END
                    WHERE id=? AND status='pending'""",
                 (status, json.dumps(result), digest, item, status, photo["id"]),
-            )
+            ).rowcount
+            if changed and photo["item"]:
+                self._changed(photo["day"])
+            if changed and retry:
+                self.db.execute(
+                    """INSERT OR IGNORE INTO photo_retries(day, item, photo_id, starts_at, ends_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (photo["day"], item, photo["id"], *retry),
+                )
 
     def complete_photo(self, photo, item, digest, items):
         """Apply one result and its checklist mark in the same transaction."""
@@ -281,6 +334,7 @@ class ChoreState:
             else:
                 status, result = "marked", target
                 self.db.execute("INSERT INTO marks VALUES (?, ?)", (photo["day"], target))
+            if status == "marked" or current["item"]:
                 self._changed(photo["day"])
             self.db.execute(
                 """UPDATE photos SET status=?, result=?, item=?, digest=?, file_id=NULL
@@ -297,6 +351,8 @@ class ChoreState:
                    WHERE id=? AND status='waiting'""",
                 (status, result, item, file_id, photo["id"]),
             ).rowcount
+            if changed and file_id:
+                self._changed(photo["day"])
         return bool(file_id and changed)
 
     def publication(self, kind, period):

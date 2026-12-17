@@ -82,12 +82,14 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
     async def download(self, file_id, path):
         path.write_bytes(file_id.encode())
 
-    async def message(self, message_id, text, *, user=PARENT, photo=None, reply=None, chat=CHAT):
+    async def message(
+        self, message_id, text, *, user=PARENT, photo=None, reply=None, chat=CHAT, sent_at=None
+    ):
         message = {
             "message_id": message_id,
             "chat": {"id": chat},
             "from": {"id": user},
-            "date": int(self.moment.timestamp()),
+            "date": int((sent_at or self.moment).timestamp()),
         }
         if photo:
             message.update(
@@ -212,6 +214,406 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
             self.sent[assignment]["reply_markup"]["inline_keyboard"][0][0]["text"],
             "Отметить",
         )
+
+    async def test_schoolday_deadlines_lock_cards_and_stale_buttons_even_before_tick(self):
+        self.set_time(MONDAY, "12:59")
+        await self.service.tick()
+        prayer = self.publication("task", f"{MONDAY}:pray")
+        read = self.publication("task", f"{MONDAY}:read")
+        care = self.publication("task", f"{MONDAY}:care")
+        homework = self.publication("task", f"{MONDAY}:homework")
+        shower = self.publication("task", f"{MONDAY}:shower")
+        self.assertIn("до 13:00", self.sent[prayer]["text"])
+        self.assertIn("до 19:00", self.sent[homework]["text"])
+        await self.click(prayer, f"mark:{MONDAY}:pray", "on-time")
+
+        self.set_time(MONDAY, "13:00")
+        self.restart()
+        await self.click(read, f"mark:{MONDAY}:read", "late")
+        self.assertIn("13:00", self.telegram.call.await_args.args[1]["text"])
+        await self.click(prayer, f"mark:{MONDAY}:pray", "undo")
+        await self.click(care, f"mark:{MONDAY}:care", "late-photo")
+        self.assertEqual(self.telegram.call.await_args.args[0], "answerCallbackQuery")
+        await self.service.tick()
+        self.assertEqual(self.service.state.marks(MONDAY), {"pray"})
+        self.assertIn("✅ Помолиться", self.sent[prayer]["text"])
+        self.assertIn("❌ Почитать Библию", self.sent[read]["text"])
+        self.assertNotIn("Прикрепи фото", self.sent[care]["text"])
+        for card in (prayer, read, care):
+            self.assertEqual(self.sent[card]["reply_markup"]["inline_keyboard"], [])
+        self.assertIn("⬜ Сделать школьную домашку", self.sent[homework]["text"])
+
+        self.set_time(MONDAY, "18:59")
+        await self.click(homework, f"mark:{MONDAY}:homework", "afternoon")
+        await self.service.tick()
+        reminder = self.sent[self.publication("deadline", f"{MONDAY}:1900")]["text"]
+        self.assertNotIn("Почитать Библию", reminder)
+        self.assertIn("Сходить в душ", reminder)
+        self.set_time(MONDAY, "19:00")
+        await self.click(shower, f"mark:{MONDAY}:shower", "late-shower", user=PARENT)
+        self.assertIn("19:00", self.telegram.call.await_args.args[1]["text"])
+        self.service.mark_interactives(self.moment.date())
+        await self.service.tick()
+        self.assertIn("❌ Сходить в душ", self.sent[shower]["text"])
+        self.assertIn("✅ Сделать школьную домашку", self.sent[homework]["text"])
+        self.assertEqual(self.sent[shower]["reply_markup"]["inline_keyboard"], [])
+        for item in ("table1", "faucets"):
+            card = self.publication("task", f"{MONDAY}:{item}")
+            await self.click(card, f"mark:{MONDAY}:{item}", item)
+        self.assertEqual(
+            self.service.state.marks(MONDAY), {"pray", "homework", "table1", "faucets"}
+        )
+        self.set_time(MONDAY, "20:00")
+        await self.service.tick()
+        summary = self.sent[self.publication("parents", MONDAY)]["text"]
+        self.assertIn("❌ Почитать Библию", summary)
+        self.assertIn("❌ Сходить в душ", summary)
+        self.assertNotIn("Помолиться", summary)
+
+    async def test_deadline_reminders_only_list_outstanding_tasks_in_their_section_once(self):
+        self.set_time(MONDAY, "12:29")
+        await self.service.tick()
+        header = self.publication("list", MONDAY)
+        morning = f"{MONDAY}:1300"
+        evening = f"{MONDAY}:1900"
+        self.assertIsNone(self.service.state.publication("deadline", morning))
+        prayer = self.publication("task", f"{MONDAY}:pray")
+        await self.click(prayer, f"mark:{MONDAY}:pray", "prayer")
+        self.set_time(MONDAY, "12:30")
+        await self.service.tick()
+        notice = self.sent[self.publication("deadline", morning)]
+        self.assertEqual(notice["reply_parameters"]["message_id"], header)
+        self.assertIn(f"tg://user?id={CHILD}", notice["text"])
+        self.assertIn("Утром до уроков", notice["text"])
+        self.assertIn("13:00", notice["text"])
+        self.assertIn("Почитать Библию", notice["text"])
+        self.assertNotIn("Помолиться", notice["text"])
+        self.assertNotIn("Сходить в душ", notice["text"])
+        self.assertNotIn("Протереть все краны", notice["text"])
+        self.restart()
+        self.telegram.call.reset_mock()
+        self.set_time(MONDAY, "12:45")
+        await self.service.tick()
+        self.telegram.call.assert_not_awaited()
+
+        self.set_time(MONDAY, "18:00")
+        await self.service.tick()
+        general = self.sent[self.publication("child", MONDAY)]["text"]
+        self.assertIn("Убрать со стола", general)
+        self.assertNotIn("Сходить в душ", general)
+        self.service.mark_interactives(self.moment.date())
+        await self.message(10, "Дело мамы: Вынести мусор")
+        self.set_time(MONDAY, "18:29")
+        await self.service.tick()
+        self.assertIsNone(self.service.state.publication("deadline", evening))
+        self.set_time(MONDAY, "18:30")
+        await self.service.tick()
+        text = self.sent[self.publication("deadline", evening)]["text"]
+        self.assertIn("После уроков до ужина", text)
+        self.assertIn("19:00", text)
+        self.assertIn("Вынести мусор", text)
+        self.assertIn("Сходить в душ", text)
+        self.assertNotIn("интерактивы", text)
+        self.assertNotIn("Убрать со стола", text)
+        self.assertNotIn("Почитать Библию", text)
+
+    async def test_reminder_marks_once_and_closes_at_deadline(self):
+        self.set_time(MONDAY, "12:30")
+        await self.service.tick()
+        notice = self.publication("deadline", f"{MONDAY}:1300")
+        buttons = self.sent[notice]["reply_markup"]["inline_keyboard"]
+        actions = {row[0]["text"]: row[0]["callback_data"].removeprefix("ch:") for row in buttons}
+        self.restart()
+        await self.click(notice, actions["⬜ Помолиться"], "pray")
+        await self.click(notice, actions["⬜ Помолиться"], "double-tap")
+        await self.service.tick()
+        self.assertEqual(self.service.state.marks(MONDAY), {"pray"})
+        card = self.publication("task", f"{MONDAY}:pray")
+        self.assertIn("✅ Помолиться", self.sent[card]["text"])
+        self.assertNotIn("Помолиться", self.sent[notice]["text"])
+        self.assertEqual(len(self.sent[notice]["reply_markup"]["inline_keyboard"]), 4)
+
+        self.set_time(MONDAY, "13:00")
+        await self.click(notice, actions["⬜ Почитать Библию"], "late-read")
+        self.assertIn("13:00", self.telegram.call.await_args.args[1]["text"])
+        await self.service.tick()
+        self.assertEqual(self.service.state.marks(MONDAY), {"pray"})
+        self.assertIn("❌ Почитать Библию", self.sent[notice]["text"])
+        self.assertEqual(self.sent[notice]["reply_markup"]["inline_keyboard"], [])
+
+    async def test_evening_reminder_photo_opens_reply_and_completes_after_review(self):
+        self.set_time(MONDAY, "18:30")
+        for item in ("interactive", "homework", "shower", "emollient", "chess", "mother"):
+            self.service.state.mark(MONDAY, item)
+        await self.service.tick()
+        notice = self.publication("deadline", f"{MONDAY}:1900")
+        [[button]] = self.sent[notice]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(button["text"], "📷 Убрать комнату")
+        await self.click(notice, button["callback_data"].removeprefix("ch:"), "room")
+        prompt = self.publication("task-photo", f"{MONDAY}:room:{CHILD}:room")
+        self.assertEqual(self.sent[prompt]["reply_parameters"]["message_id"], notice)
+        self.assertTrue(self.sent[prompt]["reply_markup"]["force_reply"])
+        self.set_time(MONDAY, "18:59")
+        self.moment = self.moment.replace(second=59)
+        self.assertTrue(await self.message(10, "", user=CHILD, photo="room-image", reply=prompt))
+        await self.service.tick()
+        card = self.publication("task", f"{MONDAY}:room")
+        for message_id in (card, notice):
+            self.assertIn("⏳ Убрать в своей комнате", self.sent[message_id]["text"])
+            self.assertFalse(self.sent[message_id]["reply_markup"]["inline_keyboard"])
+        await self.click(notice, button["callback_data"].removeprefix("ch:"), "again")
+        self.assertIn("на проверке", self.telegram.call.await_args.args[1]["text"])
+        self.set_time(MONDAY, "19:01")
+        self.restart()
+        await self.service.tick()
+        for message_id in (card, notice):
+            self.assertIn("⏳ Убрать в своей комнате", self.sent[message_id]["text"])
+            self.assertNotIn("❌", self.sent[message_id]["text"])
+        self.assertNotIn("room", self.service.state.marks(MONDAY))
+        self.service.work.mkdir()
+        self.inspect.return_value = result("room")
+        await self.service._review_photo(self.service.state.next_photo())
+        await self.service.tick()
+        self.assertEqual(self.inspect.await_args.kwargs, {"target": "room"})
+        self.assertIn("room", self.service.state.marks(MONDAY))
+        self.assertIn("✅ Убрать в своей комнате", self.sent[card]["text"])
+        self.assertIn("всё отмечено", self.sent[notice]["text"])
+        self.assertEqual(self.sent[notice]["reply_markup"]["inline_keyboard"], [])
+
+    async def test_general_reminder_button_only_works_on_the_right_message_and_day(self):
+        self.set_time(MONDAY, "18:30")
+        await self.service.tick()
+        general = self.publication("child", MONDAY)
+        afternoon = self.publication("deadline", f"{MONDAY}:1900")
+        buttons = self.sent[general]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(buttons), 3)
+        table, second, faucets = [row[0]["callback_data"].removeprefix("ch:") for row in buttons]
+        await self.click(afternoon, table, "wrong-reminder")
+        await self.click(general, second, "stranger", user=999)
+        self.assertFalse(self.service.state.marks(MONDAY))
+        self.set_time(MONDAY, "20:05")
+        await self.click(general, table, "table")
+        await self.service.tick()
+        self.assertEqual(self.service.state.marks(MONDAY), {"table1"})
+        self.assertEqual(len(self.sent[general]["reply_markup"]["inline_keyboard"]), 2)
+        self.set_time("2026-12-08", "08:00")
+        await self.click(general, faucets, "old-day")
+        self.assertEqual(self.service.state.marks(MONDAY), {"table1"})
+
+    async def test_no_deadline_reminder_for_completed_expired_or_weekend_sections(self):
+        for item in ("read", "verse", "pray", "care", "stretch"):
+            self.service.state.mark(MONDAY, item)
+        for day, value in (
+            (MONDAY, "12:30"),
+            (MONDAY, "19:00"),
+            ("2026-12-08", "13:00"),
+            (SUNDAY, "12:30"),
+            (SUNDAY, "18:30"),
+        ):
+            with self.subTest(day=day, value=value):
+                self.set_time(day, value)
+                await self.service.tick()
+                for deadline in ("1300", "1900"):
+                    self.assertIsNone(
+                        self.service.state.publication("deadline", f"{day}:{deadline}")
+                    )
+        self.assertIn("Почитать Библию", self.sent[self.publication("child", SUNDAY)]["text"])
+
+    async def test_late_rejection_reopens_only_that_task_for_ten_minutes(self):
+        self.set_time(MONDAY, "12:45")
+        await self.service.tick()
+        card = self.publication("task", f"{MONDAY}:care")
+        notice = self.publication("deadline", f"{MONDAY}:1300")
+        self.service.work.mkdir()
+        self.inspect.return_value = result(unclear=("care",))
+        await self.message(10, "", user=CHILD, photo="first", reply=card)
+        await self.service.tick()
+        self.assertIn("⏳ Умыться", self.sent[card]["text"])
+        await self.service._review_photo(self.service.state.next_photo())
+        await self.service.tick()
+        self.assertIn("⬜ Умыться", self.sent[card]["text"])
+        self.assertIsNone(self.service.state.retry_for_photo(10))
+        self.assertTrue(self.sent[card]["reply_markup"]["inline_keyboard"])
+        await self.message(11, "", user=CHILD, photo="retry", reply=card)
+        self.set_time(MONDAY, "13:00")
+        await self.service.tick()
+        self.assertIn("⏳ Умыться", self.sent[notice]["text"])
+        self.assertIn("❌ Помолиться", self.sent[notice]["text"])
+        self.assertFalse(self.sent[notice]["reply_markup"]["inline_keyboard"])
+        await self.service._review_photo(self.service.state.next_photo())
+        await self.service.tick()
+        rejection = self.publication("photo", "11")
+        for message_id in (card, notice, rejection):
+            self.assertIn("13:10:00", self.sent[message_id]["text"])
+        self.assertIn("10 минут", self.sent[rejection]["text"])
+        [[button]] = self.sent[notice]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(button["text"], "📷 Утренний уход")
+        self.assertIn("❌ Выписать стих", self.sent[notice]["text"])
+        self.restart()
+        self.set_time(MONDAY, "13:09")
+        await self.click(notice, button["callback_data"].removeprefix("ch:"), "retry")
+        prompt = self.publication("task-photo", f"{MONDAY}:care:{CHILD}:retry")
+        await self.message(12, "", user=CHILD, photo="bad-retry", reply=prompt)
+        await self.service.tick()
+        await self.service._review_photo(self.service.state.next_photo())
+        await self.service.tick()
+        self.assertIsNone(self.service.state.retry_for_photo(12))
+        self.assertIn("13:10:00", self.sent[card]["text"])
+        self.set_time(MONDAY, "13:10")
+        await self.message(13, "", user=CHILD, photo="late", reply=card)
+        await self.service.tick()
+        self.assertIsNone(self.service.state.next_photo())
+        for message_id in (card, notice):
+            self.assertIn("❌ Умыться", self.sent[message_id]["text"])
+            self.assertFalse(self.sent[message_id]["reply_markup"]["inline_keyboard"])
+
+    async def test_retry_uses_rejection_time_and_accepts_a_delayed_reply_after_restart(self):
+        self.set_time(MONDAY, "18:59")
+        await self.service.tick()
+        card = self.publication("task", f"{MONDAY}:room")
+        await self.message(10, "", user=CHILD, photo="room", reply=card)
+        await self.service.tick()
+        self.service.work.mkdir()
+        self.inspect.return_value = result(unclear=("room",))
+        self.set_time(MONDAY, "19:04")
+        self.moment = self.moment.replace(second=27)
+        await self.service._review_photo(self.service.state.next_photo())
+        self.restart()
+        await self.service.tick()
+        rejection = self.publication("photo", "10")
+        self.assertIn("19:14:27", self.sent[rejection]["text"])
+        self.set_time(MONDAY, "19:02")
+        before_rejection = self.moment
+        self.set_time(MONDAY, "19:14")
+        last_second = self.moment.replace(second=26)
+        self.set_time(MONDAY, "19:18")
+        await self.service.tick()
+        self.assertIn("❌ Убрать в своей комнате", self.sent[card]["text"])
+        await self.message(
+            11, "", user=CHILD, photo="too-early", reply=card, sent_at=before_rejection
+        )
+        await self.message(12, "", user=CHILD, photo="fixed", reply=rejection, sent_at=last_second)
+        await self.service.tick()
+        self.assertEqual(self.service.state.photo(11)["status"], "rejected")
+        self.assertIn("⏳ Убрать в своей комнате", self.sent[card]["text"])
+        self.inspect.return_value = result("room")
+        await self.service._review_photo(self.service.state.next_photo())
+        await self.service.tick()
+        self.assertEqual(self.service.state.marks(MONDAY), {"room"})
+        self.assertIn("✅ Убрать в своей комнате", self.sent[card]["text"])
+
+    async def test_retry_after_midnight_stays_with_original_day_and_delays_grade(self):
+        await self.service.tick()
+        for item in self.service.state.published_tasks(MONDAY) - {"room"}:
+            self.service.state.mark(MONDAY, item)
+        card = self.publication("task", f"{MONDAY}:room")
+        await self.message(10, "", user=CHILD, photo="room", reply=card)
+        await self.service.tick()
+        self.service.work.mkdir()
+        self.inspect.return_value = result(unclear=("room",))
+        self.set_time(MONDAY, "23:58")
+        await self.service._review_photo(self.service.state.next_photo())
+        await self.service.tick()
+        tuesday = "2026-12-08"
+        self.set_time(tuesday, "00:03")
+        self.restart()
+        await self.service.tick()
+        self.assertEqual(self.service.state.grades(MONDAY, MONDAY), {})
+        await self.click(card, f"mark:{MONDAY}:room", "night")
+        prompt = self.publication("task-photo", f"{MONDAY}:room:{CHILD}:night")
+        await self.message(11, "", user=CHILD, photo="clean", reply=prompt)
+        await self.service.tick()
+        self.set_time(tuesday, "00:10")
+        self.inspect.return_value = result("room")
+        await self.service._review_photo(self.service.state.next_photo())
+        await self.service.tick()
+        self.assertEqual(self.service.state.grades(MONDAY, MONDAY), {MONDAY: "+"})
+        self.assertEqual(self.service.state.marks(tuesday), set())
+
+    async def test_photo_deadline_uses_message_time_even_when_review_crosses_deadline(self):
+        self.set_time(MONDAY, "12:59")
+        await self.service.tick()
+        card = self.publication("task", f"{MONDAY}:care")
+        await self.message(10, "", user=CHILD, photo="care", reply=card)
+        await self.service.tick()
+        self.service.work.mkdir()
+
+        async def slow_review(*args, **kwargs):
+            self.set_time(MONDAY, "13:00")
+            return result("care")
+
+        self.inspect.side_effect = slow_review
+        await self.service._review_photo(self.service.state.next_photo())
+        await self.message(11, "", photo="late-care", reply=card)
+        await self.message(12, "Дело", photo="late-verse")
+        await self.service.tick()
+        self.assertIsNone(self.service.state.publication("photo-start", "11"))
+        self.inspect.side_effect = None
+        self.inspect.return_value = result("verse")
+        await self.service._review_photo(self.service.state.next_photo())
+        await self.service.tick()
+        self.assertEqual(self.inspect.await_count, 2)
+        self.assertEqual(self.service.state.marks(MONDAY), {"care"})
+        self.assertIn("✅ Умыться", self.sent[card]["text"])
+        self.assertFalse(self.sent[card]["reply_markup"]["inline_keyboard"])
+        for photo_id in ("11", "12"):
+            self.assertIn("истёк", self.sent[self.publication("photo", photo_id)]["text"])
+
+    async def test_photo_choice_uses_deadlines_at_submission_for_each_section(self):
+        self.set_time(MONDAY, "13:00")
+        self.inspect.return_value = result("care", "room")
+        await self.message(11, "Дело", photo="ambiguous")
+        await self.service.tick()
+        self.service.work.mkdir()
+        await self.service._review_photo(self.service.state.next_photo())
+        await self.service.tick()
+        notice = self.publication("photo", "11")
+        self.set_time(MONDAY, "19:00")
+        await self.click(notice, "photo:11:care", "expired-choice")
+        await self.service.tick()
+        choices = self.sent[notice]["reply_markup"]["inline_keyboard"]
+        self.assertEqual([row[0]["text"] for row in choices], ["Убрать комнату", "Убрать со стола"])
+        await self.click(notice, "photo:11:room", "on-time-room")
+        await self.service.tick()
+        self.assertEqual(self.service.state.marks(MONDAY), {"room"})
+        self.assertFalse(self.sent[notice]["reply_markup"]["inline_keyboard"])
+
+    async def test_delayed_telegram_delivery_uses_original_time_for_captioned_photo(self):
+        self.set_time(MONDAY, "12:59")
+        sent_at = self.moment.replace(second=59)
+        self.set_time(MONDAY, "13:05")
+        await self.message(11, "Дело", user=CHILD, photo="verse", sent_at=sent_at)
+        await self.service.tick()
+        self.service.work.mkdir()
+        self.inspect.return_value = result("verse")
+        await self.service._review_photo(self.service.state.next_photo())
+        self.assertEqual(self.service.state.marks(MONDAY), {"verse"})
+
+    async def test_midnight_grading_waits_for_a_queued_photo(self):
+        await self.service.tick()
+        for item in self.service.state.published_tasks(MONDAY) - {"room"}:
+            self.service.state.mark(MONDAY, item)
+        self.set_time(MONDAY, "18:59")
+        card = self.publication("task", f"{MONDAY}:room")
+        await self.message(10, "", user=CHILD, photo="room-image", reply=card)
+        await self.service.tick()
+        notice = self.publication("deadline", f"{MONDAY}:1900")
+        self.set_time(MONDAY, "20:00")
+        await self.service.tick()
+        parents = self.publication("parents", MONDAY)
+        self.assertIn("⏳ Убрать в своей комнате", self.sent[parents]["text"])
+        self.set_time("2026-12-08", "00:01")
+        self.restart()
+        await self.service.tick()
+        self.assertEqual(self.service.state.grades(MONDAY, MONDAY), {})
+        self.service.work.mkdir()
+        self.inspect.return_value = result("room")
+        await self.service._review_photo(self.service.state.next_photo())
+        await self.service.tick()
+        self.assertEqual(self.service.state.grades(MONDAY, MONDAY), {MONDAY: "+"})
+        self.assertIn("✅ Убрать в своей комнате", self.sent[card]["text"])
+        self.assertIn("всё отмечено", self.sent[notice]["text"])
+        self.assertIn("Все дела отмечены", self.sent[parents]["text"])
 
     async def test_faucets_can_be_marked_without_photo_on_saturday(self):
         saturday = "2026-12-12"
@@ -347,6 +749,20 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.service.tick()
         self.assertIn("✅ Помолиться", self.sent[message_id]["text"])
         self.assertEqual(set(self.sent), {message_id})
+
+    async def test_missed_deadline_counts_against_legacy_grade_after_restart(self):
+        sections = [("Утром до уроков", [Chore("pray", "Помолиться", "Помолиться")])]
+        await self.service._publish_legacy_list(self.moment.date(), sections, set(), 0)
+        message_id = self.publication("list", MONDAY)
+        self.set_time(MONDAY, "13:00")
+        await self.click(message_id, f"mark:{MONDAY}:pray", "late-prayer")
+        with patch("gerasibot.chores.checklist", return_value=sections):
+            await self.service.tick()
+        self.assertIn("❌ Помолиться", self.sent[message_id]["text"])
+        self.set_time("2026-12-08", "00:00")
+        self.restart()
+        await self.service.tick()
+        self.assertEqual(self.service.state.grades(MONDAY, MONDAY), {MONDAY: "-"})
 
     async def test_confirmation_for_text_grades_retries_after_restart_without_duplicates(self):
         tuesday = "2026-12-08"
@@ -493,9 +909,11 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         choices = self.sent[notice]["reply_markup"]["inline_keyboard"]
         self.assertIn("Утренний уход", [row[0]["text"] for row in choices])
 
+        self.set_time(MONDAY, "13:01")
         await self.click(notice, "photo:11:care", "pick", PARENT)
         await self.service.tick()
         self.assertIn("проверяю фото для дела «Утренний уход»", self.sent[notice]["text"])
+        self.assertIn("⏳ Умыться", self.sent[self.publication("task", f"{MONDAY}:care")]["text"])
         self.assertEqual(self.service.state.marks(MONDAY), set())
         self.restart()
         self.inspect.return_value = result("care")
@@ -521,6 +939,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         with self.service.state.db:
             self.service.state.db.execute("UPDATE photos SET file_id=NULL WHERE id=11")
             self.service.state.db.execute("ALTER TABLE photos DROP COLUMN sender_id")
+            self.service.state.db.execute("ALTER TABLE photos DROP COLUMN sent_at")
         self.restart()
         await self.service.tick()
         notice = self.publication("photo", "11")

@@ -1,9 +1,12 @@
 """Calendar and photo criteria for Ирэна's chores."""
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time
 
 WEEKDAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+BEFORE_SCHOOL = "Утром до уроков"
+AFTER_SCHOOL = "После уроков до ужина"
+DEADLINES = {BEFORE_SCHOOL: time(13), AFTER_SCHOOL: time(19)}
 
 PHOTO_CRITERIA = {
     "verse": "Разборчиво записанный библейский стих.",
@@ -54,7 +57,7 @@ def checklist(day: date, assignment: str = "") -> list[tuple[str, list[Chore]]]:
     care = "Умыться, почистить зубы и причесаться, нанести эмолент"
     sections = [
         (
-            "Утром до уроков" if schoolday else "Утром",
+            BEFORE_SCHOOL if schoolday else "Утром",
             [
                 Chore("read", "Почитать Библию", "Почитать Библию"),
                 Chore("verse", "Выписать стих из Библии", "Выписать стих", True),
@@ -81,7 +84,7 @@ def checklist(day: date, assignment: str = "") -> list[tuple[str, list[Chore]]]:
             )
         sections.extend(
             [
-                ("После уроков до ужина", afternoon),
+                (AFTER_SCHOOL, afternoon),
                 (
                     "После еды",
                     [
@@ -96,6 +99,16 @@ def checklist(day: date, assignment: str = "") -> list[tuple[str, list[Chore]]]:
             ("В течение дня", [Chore("faucets", "Протереть все краны", "Протереть все краны")])
         )
     return sections
+
+
+def expired_chores(day: date, now: datetime) -> dict[str, time]:
+    return {
+        chore.key: deadline
+        for title, chores in checklist(day)
+        if (deadline := DEADLINES.get(title)) is not None
+        if (day, deadline) <= (now.date(), now.time())
+        for chore in chores
+    }
 
 
 def photo_targets(day: date) -> dict[str, tuple[str, ...]]:
