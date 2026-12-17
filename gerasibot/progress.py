@@ -168,8 +168,14 @@ def validate_progress(
                     or any(type(n) is not int or not 0 <= n <= 500 for n in counts.values())
                 ):
                     raise invalid("Не удалось подтвердить счётчики результатов заданий.")
-                total = sum(counts.values())
-                done = total - counts["pending"]
+                total = row["total"]
+                done = sum(counts[status] for status in OUTCOMES if status != "pending")
+                if (
+                    type(total) is not int
+                    or not 0 <= total <= 500
+                    or counts["pending"] != max(0, total - done)
+                ):
+                    raise invalid("Не удалось подтвердить счётчики результатов заданий.")
             else:
                 tasks = _tasks(row["tasks"])
                 total = len(tasks)
@@ -250,9 +256,12 @@ def format_progress(value: dict, config: Config) -> list[str]:
     heading = ("🏠 Домашние задания" if homework else "📝 Задания на уроках") + f" · {day:%d.%m.%Y}"
     heading += f"\n{config.child_name}"
     day_counts = Counter()
+    day_score_known = True
     for row in value["lessons"]:
         day_counts.update(_lesson_counts(row, homework=homework))
-    day_percent = counts_percent(day_counts)
+        if not homework and row["completed"] > row["total"]:
+            day_score_known = False
+    day_percent = counts_percent(day_counts) if day_score_known else None
     if day_percent is not None:
         heading += f"\nУспеваемость: {day_percent}%"
     names = Counter(row["subject"] for row in value["lessons"])
@@ -264,7 +273,8 @@ def format_progress(value: dict, config: Config) -> list[str]:
             title += "\n" + row["topic"]
         lines = [title]
         lesson_counts = _lesson_counts(row, homework=homework)
-        lesson_percent = counts_percent(lesson_counts)
+        score_known = homework or row["completed"] <= row["total"]
+        lesson_percent = counts_percent(lesson_counts) if score_known else None
         if lesson_percent is not None:
             lines.append(f"Успеваемость: {lesson_percent}%")
         if homework:
@@ -283,7 +293,7 @@ def format_progress(value: dict, config: Config) -> list[str]:
         else:
             lines.append(
                 f"Ответы на {row['completed']} из {row['total']}"
-                if row["total"]
+                if row["total"] or row["completed"]
                 else "Заданий на уроке нет"
             )
             lines.extend(_outcome_lines(lesson_counts, homework=False))

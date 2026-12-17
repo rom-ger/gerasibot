@@ -11,6 +11,8 @@ from .config import ROOT, Config, UserError
 from .desktop import read_result
 from .schedule import filter_schedule, is_ignored_lesson, validate_schedule
 
+API_CACHE_VERSION = 1  # Earlier API schedules may be missing school consultations.
+
 
 def require_weekday(moment: datetime) -> None:
     if moment.weekday() >= 5:
@@ -45,7 +47,7 @@ def classwork_due(config: Config, schedule: dict) -> datetime | None:
     if not lessons:
         return None
     day = datetime.fromisoformat(schedule["date"]).date()
-    return max(lesson_moment(config, day, lesson) for lesson in lessons) + timedelta(minutes=45)
+    return max(lesson_moment(config, day, lesson) for lesson in lessons) + timedelta(minutes=60)
 
 
 class DayScheduleStore:
@@ -60,6 +62,10 @@ class DayScheduleStore:
         if value is None:
             return None
         try:
+            if isinstance(value, dict):
+                version = value.pop("cache_version", None)
+                if value.get("source") == "api" and version != API_CACHE_VERSION:
+                    return None
             return filter_schedule(validate_schedule(value, value["request_id"], self.config, day))
         except (UserError, KeyError, TypeError):
             return None
@@ -71,7 +77,9 @@ class DayScheduleStore:
         fd, temp = tempfile.mkstemp(dir=self.directory, prefix=".schedule-")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as file:
-                json.dump(schedule, file, ensure_ascii=False)
+                json.dump(
+                    {**schedule, "cache_version": API_CACHE_VERSION}, file, ensure_ascii=False
+                )
             os.replace(temp, self.directory / f"{day.isoformat()}.json")
         finally:
             if os.path.exists(temp):

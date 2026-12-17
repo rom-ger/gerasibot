@@ -136,7 +136,7 @@ class ProgressDeliveryTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await handler.aclose()
 
-    async def test_automatic_reports_fire_at_last_start_plus_45_and_at_1730_only_once(self):
+    async def test_automatic_reports_fire_at_last_start_plus_60_and_at_1730_only_once(self):
         service = self.make_progress()
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
@@ -145,7 +145,7 @@ class ProgressDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 self.schedules,
                 service,
                 state_dir=directory,
-                now=NOON.replace(hour=11, minute=44),
+                now=NOON.replace(hour=11, minute=59, second=59),
             )
             self.inspect.assert_not_awaited()
             await process_progress_once(
@@ -153,11 +153,11 @@ class ProgressDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 self.schedules,
                 service,
                 state_dir=directory,
-                now=NOON.replace(hour=11, minute=45),
+                now=NOON,
             )
             self.assertEqual(self.inspect.await_count, 1)
             await process_progress_once(
-                CONFIG, self.schedules, service, state_dir=directory, now=NOON
+                CONFIG, self.schedules, service, state_dir=directory, now=NOON.replace(minute=1)
             )
             self.assertEqual(self.inspect.await_count, 1)
             self.inspect.return_value = progress_value("homework")

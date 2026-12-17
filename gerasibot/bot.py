@@ -265,7 +265,7 @@ async def run_bot(config: Config) -> None:
         )
         logger.info(
             "Будни, %s: уроки с 08:00; расписание 09:00; напоминания за минуту до урока; "
-            "задания после последнего урока +45 минут; домашка 17:30.",
+            "задания через 60 минут после начала последнего урока; домашка 17:30.",
             config.timezone,
         )
         offset = 0
@@ -337,7 +337,7 @@ async def _run_until_stopped(config: Config) -> None:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     # HTTP client request logs would contain the bot token in the URL.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)

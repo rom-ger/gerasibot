@@ -21,6 +21,7 @@ from gerasibot.foxford_api import (
     parse_calendar,
     webinar_lesson_url,
 )
+from gerasibot.lesson_reminders import reminder_lessons
 from gerasibot.progress import format_progress, validate_progress
 from gerasibot.progress_delivery import ProgressPublisher
 from gerasibot.schedule import format_schedule
@@ -86,7 +87,7 @@ class FoxfordPayloadTests(unittest.TestCase):
         self.assertNotIn("Физическая культура", [row["subject"] for row in rows])
         self.assertNotIn("Тренажеры", [row["subject"] for row in rows])
         self.assertTrue(all("user_id=123" in row["detail_path"] for row in rows))
-        self.assertEqual(classwork_due(CONFIG, result).strftime("%H:%M"), "13:45")
+        self.assertEqual(classwork_due(CONFIG, result).strftime("%H:%M"), "14:00")
         self.assertNotIn("МСК", format_schedule(result, CONFIG))
 
     def test_calendar_excludes_hidden_extra_and_personal_events(self):
@@ -97,6 +98,55 @@ class FoxfordPayloadTests(unittest.TestCase):
         self.assertNotIn("Окружающий мир", [row["subject"] for row in result["lessons"]])
         self.assertNotIn("Личное событие", format_schedule(result, CONFIG))
         self.assertNotIn("Клуб", format_schedule(result, CONFIG))
+
+    def test_hidden_school_consultations_are_kept_with_reminders_and_daily_deadline(self):
+        for day, subject, start, identifier, deadline in [
+            (date(2026, 12, 9), "Консультации по русскому языку", "13:00", 590863, "14:00"),
+            (date(2026, 12, 10), "Консультации по математике", "14:00", 590849, "15:00"),
+        ]:
+            with self.subTest(day=day):
+                raw = fixture("calendar")
+                self.assertIn(164, raw["settings"]["hidden_disciplines"])
+                result = parse_calendar(raw, CONFIG, day)
+                consultation = next(row for row in result["lessons"] if row["subject"] == subject)
+                self.assertEqual(consultation["lesson_id"], identifier)
+                self.assertIn(f"{start} · {subject}", format_schedule(result, CONFIG))
+                reminders = list(reminder_lessons(CONFIG, result))
+                reminder = next(row for row in reminders if row[0] == consultation)
+                self.assertEqual((reminder[2] - reminder[1]).total_seconds(), 60)
+                self.assertEqual(classwork_due(CONFIG, result).strftime("%H:%M"), deadline)
+                self.assertNotIn("Клуб", format_schedule(result, CONFIG))
+
+    def test_consultations_still_respect_time_cancellation_and_extra_program_filters(self):
+        day = date(2026, 12, 9)
+        raw = fixture("calendar")
+        consultation = next(
+            row for row in raw["items"] if row.get("url") == "/courses/18595/lessons/590863"
+        )
+        consultation["cancelled"] = True
+        result = parse_calendar(raw, CONFIG, day)
+        self.assertIn(
+            "13:00 · Консультации по русскому языку — отменён", format_schedule(result, CONFIG)
+        )
+        self.assertFalse(
+            any(row[0]["lesson_id"] == 590863 for row in reminder_lessons(CONFIG, result))
+        )
+        for changes in [
+            {"starts_at": "2026-12-09T07:59:00+03:00"},
+            {"starts_at": "2026-12-10T13:00:00+03:00"},
+            {"type": "ExtraExternshipLesson"},
+        ]:
+            with self.subTest(changes=changes):
+                changed = copy.deepcopy(raw)
+                next(
+                    row for row in changed["items"] if row.get("url") == consultation["url"]
+                ).update(changes)
+                result = parse_calendar(changed, CONFIG, day)
+                self.assertNotIn(590863, [row["lesson_id"] for row in result["lessons"]])
+        raw["settings"]["extra_disciplines"].append(164)
+        self.assertNotIn(
+            590863, [row["lesson_id"] for row in parse_calendar(raw, CONFIG, day)["lessons"]]
+        )
 
     def test_dates_are_converted_before_filtering_and_unavailable_is_not_cancelled(self):
         raw = fixture("calendar")
@@ -147,7 +197,6 @@ class FoxfordPayloadTests(unittest.TestCase):
         )
         self.assertEqual(sum(classwork_counts(fixture("classwork_empty")).values()), 0)
         for change in [
-            {"tasks_count": 4},
             {"solved_tasks_count": -1},
             {"failed_tasks_count": True},
         ]:
@@ -186,6 +235,40 @@ class FoxfordPayloadTests(unittest.TestCase):
 
 
 class FoxfordClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_api_cache_without_consultations_is_refreshed_without_republishing(self):
+        day = date(2026, 12, 9)
+        old = parse_calendar(fixture("calendar"), CONFIG, day)
+        old["lessons"] = [row for row in old["lessons"] if row["lesson_id"] != 590863]
+        directory = Path(self.temp.name) / "schedules"
+        directory.mkdir()
+        path = directory / f"{day.isoformat()}.json"
+        # The earlier cache format contains just the schedule, with no version.
+        path.write_text(json.dumps(old))
+        store = DayScheduleStore(CONFIG, directory)
+        self.assertIsNone(store.load(day))
+        telegram = AsyncMock()
+        async with self.client(
+            lambda request: httpx.Response(200, json=fixture("calendar"))
+        ) as client:
+            schedules = SchedulePublisher(
+                telegram,
+                CONFIG,
+                self.api(client).schedule,
+                asyncio.Lock(),
+                clock=lambda: datetime(2026, 12, 9, 12, 59, tzinfo=ZoneInfo(CONFIG.timezone)),
+                store=store,
+                cache_source="api",
+            )
+            try:
+                result = await schedules.get_schedule()
+                self.assertIn(590863, [row["lesson_id"] for row in result["lessons"]])
+                self.assertEqual(store.load(day), result)
+                self.assertEqual(await schedules.get_schedule(), result)
+                self.assertEqual(len(self.requests), 1)
+                telegram.call.assert_not_awaited()
+            finally:
+                await schedules.aclose()
+
     async def test_live_group_link_is_resolved_and_homework_uses_actual_lesson_id(self):
         raw = fixture("calendar")
         raw["items"][1]["url"] = "/groups/1339404"
@@ -254,7 +337,7 @@ class FoxfordClientTests(unittest.IsolatedAsyncioTestCase):
         ]
         store = DayScheduleStore(CONFIG, Path(self.temp.name) / "schedules")
         store.save(old)
-        self.assertEqual(classwork_due(CONFIG, store.load(DAY)).strftime("%H:%M"), "10:45")
+        self.assertEqual(classwork_due(CONFIG, store.load(DAY)).strftime("%H:%M"), "11:00")
         telegram = AsyncMock()
         async with self.client(
             lambda request: httpx.Response(200, json=fixture("calendar"))
@@ -274,7 +357,7 @@ class FoxfordClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(result["lessons"]), 3)
                 self.assertEqual(store.load(DAY)["source"], "api")
                 telegram.call.assert_not_awaited()
-                self.assertEqual(classwork_due(CONFIG, result).strftime("%H:%M"), "13:45")
+                self.assertEqual(classwork_due(CONFIG, result).strftime("%H:%M"), "14:00")
                 await schedules.get_schedule()
                 self.assertEqual(len(self.requests), 1)
             finally:
@@ -341,6 +424,69 @@ class FoxfordClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(UserError):
             validate_progress(broken, value["request_id"], CONFIG, DAY, "classwork", lessons)
 
+    async def test_classwork_report_keeps_foxford_counters_when_answers_exceed_total(self):
+        lessons = parse_calendar(fixture("calendar"), CONFIG, DAY)["lessons"][-2:]
+        for total, solved, partial, failed in [(0, 2, 1, 0), (4, 2, 1, 2)]:
+            with self.subTest(total=total):
+                raw = {
+                    "classwork": {
+                        "tasks_count": total,
+                        "solved_tasks_count": solved,
+                        "partially_tasks_count": partial,
+                        "failed_tasks_count": failed,
+                    }
+                }
+
+                def responder(request, raw=raw):
+                    data = (
+                        raw
+                        if request.url.path == lessons[0]["detail_path"].split("?")[0]
+                        else colored_classwork()
+                    )
+                    return httpx.Response(200, json=data)
+
+                async with self.client(responder) as client:
+                    value = await self.api(client).progress(DAY, "classwork", lessons)
+                row = value["lessons"][0]
+                self.assertEqual(row["total"], total)
+                self.assertEqual(row["completed"], solved + partial + failed)
+                self.assertEqual(
+                    row["counts"],
+                    {"excellent": solved, "mistakes": partial, "incorrect": failed, "pending": 0},
+                )
+                text = format_progress(value, CONFIG)[0]
+                heading, first, second = text.split("\n\n")
+                self.assertIn(f"Ответы на {solved + partial + failed} из {total}", first)
+                self.assertIn("🟢 Без ошибок: 2", first)
+                self.assertIn("🟠 С ошибками: 1", first)
+                if failed:
+                    self.assertIn(f"🔴 Неверно: {failed}", first)
+                self.assertNotIn("Заданий на уроке нет", first)
+                self.assertNotIn("Без ответа", first)
+                self.assertNotIn("Успеваемость", first)
+                self.assertNotIn("Успеваемость", heading)
+                self.assertIn(lessons[1]["subject"], second)
+                self.assertIn("Ответы на 5 из 6", second)
+                self.assertIn("Успеваемость: 42%", second)
+
+    async def test_api_classwork_validation_still_rejects_invalid_counters(self):
+        lessons = parse_calendar(fixture("calendar"), CONFIG, DAY)["lessons"][:1]
+        async with self.client(
+            lambda request: httpx.Response(200, json=colored_classwork())
+        ) as client:
+            value = await self.api(client).progress(DAY, "classwork", lessons)
+        for changes in [
+            {"total": -1},
+            {"total": True},
+            {"total": 501},
+            {"completed": 4},
+            {"counts": {"excellent": 2, "mistakes": 1, "incorrect": 2, "pending": 2}},
+        ]:
+            broken = copy.deepcopy(value)
+            broken["lessons"][0].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(UserError):
+                validate_progress(broken, value["request_id"], CONFIG, DAY, "classwork", lessons)
+
     async def test_homework_report_keeps_our_score_formula_and_sections(self):
         lesson = parse_calendar(fixture("calendar"), CONFIG, DAY)["lessons"][1]
         async with self.client(
@@ -361,6 +507,15 @@ class FoxfordClientTests(unittest.IsolatedAsyncioTestCase):
             ) as client:
                 result = await self.api(client).progress(DAY, kind, lessons)
             self.assertNotIn("Успеваемость", format_progress(result, CONFIG)[0])
+
+    async def test_started_homework_is_included_as_unanswered(self):
+        lessons = parse_calendar(fixture("calendar"), CONFIG, DAY)["lessons"][1:2]
+        task = {**fixture("homework")[0], "status": "started"}
+        async with self.client(lambda request: httpx.Response(200, json=[task])) as client:
+            value = await self.api(client).progress(DAY, "homework", lessons)
+        text = format_progress(value, CONFIG)[0]
+        self.assertIn("Обязательные: ответы на 0 из 1 · 0%", text)
+        self.assertIn("⚪ Без ответа: 1", text)
 
     async def test_unavailable_homework_is_not_a_wrong_answer_and_does_not_lower_score(self):
         lessons = parse_calendar(fixture("calendar"), CONFIG, DAY)["lessons"][1:2]

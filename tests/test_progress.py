@@ -193,7 +193,7 @@ class DayScheduleTests(unittest.TestCase):
             self.assertEqual(report_lessons(CONFIG, schedule, moment, manual=manual), [eight])
         self.assertNotIn("07:59", format_schedule(schedule, CONFIG))
         self.assertIn("08:00 · Чтение", format_schedule(schedule, CONFIG))
-        self.assertEqual(classwork_due(CONFIG, schedule).strftime("%H:%M"), "08:45")
+        self.assertEqual(classwork_due(CONFIG, schedule).strftime("%H:%M"), "09:00")
         early_only = {**SCHEDULE, "lessons": [early]}
         self.assertIsNone(classwork_due(CONFIG, early_only))
         self.assertIn("уроков по школьной программе нет", format_schedule(early_only, CONFIG))
@@ -212,7 +212,7 @@ class DayScheduleTests(unittest.TestCase):
                 store.save(schedule)
                 cached = store.load(DAY)
                 self.assertEqual(cached["lessons"], SCHEDULE["lessons"])
-                self.assertEqual(classwork_due(CONFIG, schedule).strftime("%H:%M"), "11:45")
+                self.assertEqual(classwork_due(CONFIG, schedule).strftime("%H:%M"), "12:00")
                 moment = datetime(2026, 12, 4, 19, tzinfo=ZoneInfo(CONFIG.timezone))
                 for manual in (True, False):
                     self.assertEqual(
@@ -253,7 +253,7 @@ class DayScheduleTests(unittest.TestCase):
                 {"subject": "Изо", "start": "15:00", "cancelled": True},
             ],
         }
-        self.assertEqual(classwork_due(CONFIG, schedule).strftime("%H:%M"), "13:45")
+        self.assertEqual(classwork_due(CONFIG, schedule).strftime("%H:%M"), "14:00")
         self.assertIsNone(classwork_due(CONFIG, {**SCHEDULE, "lessons": []}))
 
     def test_weekends_are_not_workdays(self):

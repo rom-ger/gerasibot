@@ -20,6 +20,8 @@ from .schedule import MIN_LESSON_START, is_ignored_subject, validate_schedule
 
 ORIGIN = "https://foxford.ru"
 MAX_RESPONSE = 4 * 1024 * 1024
+# Foxford groups school consultations under this discipline, even when hidden in the UI.
+SCHOOL_CONSULTATION_DISCIPLINE = 164
 DETAIL_PATH = re.compile(
     r"/api/user/calendar/items/course_lessons/(?P<group_id>[1-9]\d*)\?user_id=[1-9]\d*\Z"
 )
@@ -30,12 +32,13 @@ TASK_STATUSES = {
     "solved": "excellent",
     "partially": "mistakes",
     "failed": "incorrect",
-    # Explicitly empty or unattempted results; missing and unknown fields are errors.
+    # Known states without a submitted answer; missing and unknown fields are errors.
     None: "pending",
     "new": "pending",
     "pending": "pending",
     "unanswered": "pending",
     "not_started": "pending",
+    "started": "pending",
     "unavailable": "unavailable",
 }
 
@@ -114,7 +117,7 @@ def parse_calendar(data: object, config: Config, day, *, lesson_urls: dict | Non
         not integer(value, maximum=10**9) for value in [*hidden, *extra]
     ):
         raise invalid("Не удалось подтвердить фильтры школьного расписания.")
-    excluded = set(hidden) | set(extra)
+    excluded = (set(hidden) - {SCHOOL_CONSULTATION_DISCIPLINE}) | set(extra)
     lessons = []
     for row in [*items, *long_items]:
         if not isinstance(row, dict):
@@ -205,9 +208,9 @@ def classwork_counts(data: object) -> dict[str, int]:
     )
     if any(not integer(value) for value in (total, solved, partial, failed)):
         raise invalid("Не удалось прочитать счётчики заданий на уроке.")
-    pending = total - solved - partial - failed
-    if pending < 0:
-        raise invalid("Счётчики заданий на уроке противоречат друг другу.")
+    # Foxford can return results while tasks_count is still zero or too small.
+    # Keep those results; an unavailable remainder must not become a negative count.
+    pending = max(0, total - solved - partial - failed)
     return dict(zip(OUTCOMES, (solved, partial, failed, pending), strict=True))
 
 
@@ -415,10 +418,11 @@ class FoxfordAPI:
                 path = lesson.get("detail_path")
                 if not isinstance(path, str) or not DETAIL_PATH.fullmatch(path):
                     raise invalid()
-                counts = classwork_counts(await self.get_json(path))
+                data = await self.get_json(path)
+                counts = classwork_counts(data)
                 row.update(
                     counts=counts,
-                    total=sum(counts.values()),
+                    total=data["classwork"]["tasks_count"],
                     completed=sum(counts.values()) - counts["pending"],
                 )
             else:
