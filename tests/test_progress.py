@@ -10,6 +10,7 @@ from test_schedule import CONFIG, DAY, SCHEDULE
 
 from gerasibot.config import UserError
 from gerasibot.day_schedule import DayScheduleStore, classwork_due, report_lessons, require_weekday
+from gerasibot.haiku import SCHOOL_NEGATIVE, SCHOOL_POSITIVE
 from gerasibot.progress import format_progress, performance_percent, validate_progress
 from gerasibot.schedule import format_schedule
 
@@ -63,14 +64,29 @@ class ProgressTests(unittest.TestCase):
 
     def test_classwork_report_matches_four_colored_bars(self):
         messages = format_progress(self.checked(progress_value()), CONFIG)
+        self.assertEqual(len(messages), 1)
+        report, poem = messages[0].rsplit("\n\n", 1)
+        self.assertIn(poem, SCHOOL_POSITIVE)
         self.assertEqual(
-            messages,
-            [
-                "📝 Задания на уроках · 04.12.2026\nИрэна\nУспеваемость: 75%\n\n"
-                "📘 Математика\nУспеваемость: 75%\nОтветы на 4 из 4\n"
-                "🟢 Без ошибок: 2\n🟠 С ошибками: 2"
-            ],
+            report,
+            "📝 Задания на уроках · 04.12.2026\nИрэна\nУспеваемость: 75%\n\n"
+            "📘 Математика\nУспеваемость: 75%\nОтветы на 4 из 4\n"
+            "🟢 Без ошибок: 2\n🟠 С ошибками: 2",
         )
+
+    def test_haiku_uses_attempts_and_ignores_locked_homework(self):
+        data = progress_value("homework")
+        row = data["lessons"][0]
+        row["extra"] = [task(4, "unavailable")]
+        text = format_progress(self.checked(data), CONFIG)[0]
+        poem = text.rsplit("\n\n", 1)[1]
+        self.assertIn(poem, SCHOOL_POSITIVE)
+        self.assertNotIn(poem, format_progress(progress_value(), CONFIG)[0])
+        row["required"] = []
+        for extra in ([task(4, "unavailable")], []):
+            row["extra"] = extra
+            text = format_progress(self.checked(data), CONFIG)[0]
+            self.assertEqual(text.count("\n\n"), 1)
 
     def test_homework_separates_required_attempts_from_optional_pending_tasks(self):
         text = format_progress(self.checked(progress_value("homework")), CONFIG)[0]
@@ -124,6 +140,7 @@ class ProgressTests(unittest.TestCase):
         text = format_progress(self.checked(data), CONFIG)[0]
         self.assertIn("Ответы на 3 из 4", text)
         self.assertIn("Успеваемость: 63%", text)
+        self.assertIn(text.rsplit("\n\n", 1)[1], SCHOOL_NEGATIVE)
         self.assertIn("⚪ Без ответа: 1", text)
 
     def test_different_lessons_of_one_subject_are_not_merged(self):
@@ -149,6 +166,8 @@ class ProgressTests(unittest.TestCase):
         self.assertGreater(len(messages), 1)
         self.assertTrue(all(len(message) <= 4000 for message in messages))
         self.assertEqual(sum(message.count("📘") for message in messages), 24)
+        self.assertIn(messages[-1].rsplit("\n\n", 1)[1], SCHOOL_NEGATIVE)
+        self.assertEqual(sum(message.count("\n\n") for message in messages), 25)
 
     def test_score_uses_quality_weights_and_counts_every_task(self):
         self.assertEqual(performance_percent([task(1, "excellent")]), 100)

@@ -10,6 +10,7 @@ from gerasibot.bot import run_bot
 from gerasibot.chore_rules import Chore
 from gerasibot.chores import Chores
 from gerasibot.config import Config, UserError
+from gerasibot.haiku import CHORES_NEGATIVE, CHORES_POSITIVE
 
 CHAT = -100123456
 CHILD = 321
@@ -125,6 +126,30 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
 
     def publication(self, kind, day):
         return self.service.state.publication(kind, day)["message_id"]
+
+    def assert_haiku(self, text, poems):
+        body, separator, ending = text.rpartition("\n\n<i>")
+        self.assertTrue(separator and ending.endswith("</i>"))
+        self.assertNotIn("<i>", body)
+        self.assertIn(ending.removesuffix("</i>"), poems)
+
+    async def test_reminder_haiku_survives_restart_and_changes_on_completion(self):
+        self.set_time(MONDAY, "12:30")
+        await self.service.tick()
+        notice = self.publication("deadline", f"{MONDAY}:1300")
+        original = self.sent[notice]["text"]
+        self.assert_haiku(original, CHORES_NEGATIVE)
+        self.restart()
+        self.telegram.call.reset_mock()
+        await self.service.tick()
+        self.telegram.call.assert_not_awaited()
+        self.service.state.mark(MONDAY, "pray")
+        await self.service.tick()
+        self.assertTrue(self.sent[notice]["text"].endswith(original.split("<i>")[1]))
+        for item in ("read", "verse", "care", "stretch"):
+            self.service.state.mark(MONDAY, item)
+        await self.service.tick()
+        self.assert_haiku(self.sent[notice]["text"], CHORES_POSITIVE)
 
     async def test_only_the_list_header_is_pinned_and_replaced_after_restart(self):
         # A pre-existing checklist can have a manual pin despite no recorded bot pin.
@@ -360,6 +385,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         card = self.publication("task", f"{MONDAY}:room")
         for message_id in (card, notice):
             self.assertIn("⏳ Убрать в своей комнате", self.sent[message_id]["text"])
+            self.assertNotIn("<i>", self.sent[message_id]["text"])
             self.assertFalse(self.sent[message_id]["reply_markup"]["inline_keyboard"])
         await self.click(notice, button["callback_data"].removeprefix("ch:"), "again")
         self.assertIn("на проверке", self.telegram.call.await_args.args[1]["text"])
@@ -378,6 +404,9 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("room", self.service.state.marks(MONDAY))
         self.assertIn("✅ Убрать в своей комнате", self.sent[card]["text"])
         self.assertIn("всё отмечено", self.sent[notice]["text"])
+        self.assert_haiku(
+            self.sent[self.publication("photo-result", "10")]["text"], CHORES_POSITIVE
+        )
         self.assertEqual(self.sent[notice]["reply_markup"]["inline_keyboard"], [])
 
     async def test_general_reminder_button_only_works_on_the_right_message_and_day(self):
@@ -446,6 +475,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         for message_id in (card, notice, rejection):
             self.assertIn("13:10:00", self.sent[message_id]["text"])
         self.assertIn("10 минут", self.sent[rejection]["text"])
+        self.assert_haiku(self.sent[rejection]["text"], CHORES_NEGATIVE)
         [[button]] = self.sent[notice]["reply_markup"]["inline_keyboard"]
         self.assertEqual(button["text"], "📷 Утренний уход")
         self.assertIn("❌ Выписать стих", self.sent[notice]["text"])
@@ -701,6 +731,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.state.grades(SUNDAY, SUNDAY), {SUNDAY: "+"})
         confirmation = self.sent[self.publication("grade", f"auto:{SUNDAY}")]
         self.assertIn("автоматическая оценка за 13.12 — +", confirmation["text"])
+        self.assert_haiku(confirmation["text"], CHORES_POSITIVE)
         self.assertEqual(confirmation["reply_parameters"]["message_id"], checklist)
         self.assertEqual(self.publication("weekly", MONDAY), weekly)
         self.assertNotIn("предварительный", self.sent[weekly]["text"])
@@ -725,6 +756,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.state.grades(MONDAY, thursday), {MONDAY: "-", tuesday: "+"})
         confirmation = self.sent[self.publication("grade", f"auto:{MONDAY}")]
         self.assertIn("автоматическая оценка за 07.12 — −", confirmation["text"])
+        self.assert_haiku(confirmation["text"], CHORES_NEGATIVE)
         sent = dict(self.sent)
         await self.service.tick()
         self.assertEqual(self.sent, sent)
@@ -788,6 +820,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(confirmation["reply_parameters"]["message_id"], 10)
         self.assertIn(f'<a href="tg://user?id={MOTHER}">мама</a>', confirmation["text"])
         self.assertIn("07.12 — + (40 ₽ в итог недели)\n08.12 — −", confirmation["text"])
+        self.assertNotIn("<i>", confirmation["text"])
         sent = set(self.sent)
         await self.message(10, "Пн +, Вт -", user=MOTHER)
         await self.service.tick()

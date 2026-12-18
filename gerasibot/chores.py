@@ -28,6 +28,7 @@ from .chore_rules import (
 from .chore_state import ChoreState
 from .config import ROOT, Config, UserError
 from .cookie_bridge import _private_directory
+from .haiku import with_chore_haiku
 from .photo_review import review_images
 from .telegram import pin_message
 
@@ -80,6 +81,13 @@ def _chore_label(chore, retries):
     if until := retries.get(chore.key):
         label += f" · новое фото до <b>{until:%H:%M:%S}</b>"
     return label
+
+
+def _list_haiku(text, period, marks, total, expired, pending):
+    complete = len(marks) == total
+    if complete or expired.keys() - marks - pending:
+        return with_chore_haiku(text, f"list:{period}", positive=complete)
+    return text
 
 
 def _mention(user, label):
@@ -316,6 +324,8 @@ class Chores:
         ]
         label = "оценка записана" if len(rows) == 1 else "оценки записаны"
         text = f"✅ {self.family_mentions[user]}, {label}.\n" + "\n".join(rows)
+        if len(set(grades.values())) == 1:
+            text = with_chore_haiku(text, event, positive="+" in grades.values())
         self.state.grade(grades, event, text=text, reply_to=reply_to)
 
     def _parent_text(self, user, message, sent_day):
@@ -402,10 +412,11 @@ class Chores:
             else:
                 grade = "-"
                 result = "−. Остались дела без отметки."
+            text = f"{self.child}, автоматическая оценка за {day:%d.%m} — {result}"
             self.state.auto_grade(
                 period,
                 grade,
-                text=f"{self.child}, автоматическая оценка за {day:%d.%m} — {result}",
+                text=with_chore_haiku(text, f"auto:{period}", positive=grade == "+"),
                 reply_to=record["message_id"],
             )
 
@@ -518,8 +529,11 @@ class Chores:
                 return
         elif now.time() < REMIND_PARENTS:
             return
-        remaining = "\n".join(f"{icon} {label}" for _, _, icon, label in self._remaining(day))
+        chores = self._remaining(day)
+        remaining = "\n".join(f"{icon} {label}" for _, _, icon, label in chores)
         summary = f"Ещё не отмечено:\n{remaining}" if remaining else "Все дела отмечены."
+        if not chores or any(icon != "⏳" for _, _, icon, _ in chores):
+            summary = with_chore_haiku(summary, f"parents:{period}", positive=not chores)
         await self._publish(
             "parents",
             period,
@@ -578,6 +592,8 @@ class Chores:
                     continue
                 symbol = "📷" if chore.photo_required else "⬜"
                 buttons.append([_button(f"{symbol} {chore.button}", f"done:{period}:{chore.key}")])
+        if not chores or any(icon != "⏳" for _, icon, _ in chores):
+            text = with_chore_haiku(text, f"{kind}:{key}", positive=not chores)
         await self._publish(kind, key, text, buttons, reply_to=self._list_message(period))
 
     async def _publish_list(self, day):
@@ -590,11 +606,12 @@ class Chores:
             return
         total = sum(len(chores) for _, chores in sections)
         header = f"{self.child}, твои дела на {day:%d.%m}\nОтмечено {len(marks)} из {total}."
-        delivered = await self._publish("list", period, header)
         now = self.now()
         historical = day != now.date()
         expired, retries = self._photo_deadlines(day, now)
         pending = self._pending_items(day, marks)
+        header = _list_haiku(header, period, marks, total, expired, pending)
+        delivered = await self._publish("list", period, header)
         published = self.state.published_tasks(period) if historical else set()
         for title, chores in sections:
             for chore in chores:
@@ -645,7 +662,8 @@ class Chores:
                 "📷 Для этих дел пришли фото с подписью «Дело».",
             )
         )
-        if await self._publish("list", period, "\n".join(lines), keyboard):
+        text = _list_haiku("\n".join(lines), period, marks, total, expired, pending)
+        if await self._publish("list", period, text, keyboard):
             self.state.rendered(period, revision)
 
     async def _publish_week(self, monday):
@@ -669,6 +687,8 @@ class Chores:
         )
         if len(grades) != 7:
             text += "\n— означает, что оценку за день ещё не поставили."
+        elif len(set(grades.values())) == 1:
+            text = with_chore_haiku(text, f"weekly:{period}", positive=plus == 7)
         await self._publish("weekly", period, text)
 
     async def _unpin_previous_lists(self):
@@ -869,10 +889,11 @@ class Chores:
             label = PHOTO_LABELS[photo["item"]]
             if photo["item"] == "table":
                 label += f" · {result.removeprefix('table')}-й раз"
+            text = f"{sender}, дело отмечено — {label.lower()}."
             await self._publish(
                 "photo-result",
                 period,
-                f"{sender}, дело отмечено — {label.lower()}.",
+                with_chore_haiku(text, f"photo:{period}", positive=True),
                 reply_to=photo["id"],
                 once=True,
             )
@@ -914,4 +935,6 @@ class Chores:
                 f"\nНа повторную отправку есть 10 минут. Пришли новое фото для дела "
                 f"«{PHOTO_LABELS[photo['item']]}» ответом на это сообщение до <b>{until:%H:%M:%S}</b>."
             )
+        if result in ("criteria", "expired", "duplicate"):
+            text = with_chore_haiku(text, f"photo:{period}", positive=False)
         await self._publish("photo", period, f"{sender}, {text}", buttons, reply_to=photo["id"])

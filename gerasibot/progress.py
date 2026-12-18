@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .config import Config, UserError
 from .desktop import run_desktop_job
+from .haiku import school_haiku
 from .schedule import lesson_identity
 
 KINDS = {"classwork", "homework"}
@@ -306,6 +307,10 @@ def format_progress(value: dict, config: Config) -> list[str]:
             current = heading
         current += "\n\n" + block
     if blocks:
+        if day_percent is not None:
+            poem = school_haiku(day.date(), homework=homework, positive=not day_counts["pending"])
+            if len(current) + 2 + len(poem) <= 4000:
+                current += "\n\n" + poem
         messages.append(current)
     if any(len(message) > 4000 for message in messages):
         raise UserError("PROGRESS_SIZE", "Отчёт слишком длинный для Telegram.")
