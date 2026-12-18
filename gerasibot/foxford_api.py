@@ -2,24 +2,32 @@
 
 import asyncio
 import json
+import logging
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from html.parser import HTMLParser
 from http.cookiejar import Cookie
+from pathlib import Path
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 import httpx
 
 from .config import Config, UserError
-from .cookie_bridge import FoxfordCookieStore
+from .cookie_bridge import CookieRefresh, FoxfordCookieStore, _write_private
 from .progress import OUTCOMES, validate_progress
 from .schedule import MIN_LESSON_START, is_ignored_subject, validate_schedule
 
+logger = logging.getLogger(__name__)
+
 ORIGIN = "https://foxford.ru"
 MAX_RESPONSE = 4 * 1024 * 1024
+REFRESH_LIMIT = 3
+REFRESH_WINDOW = 15 * 60
+REFRESH_PAUSE = 30 * 60
 # Foxford groups school consultations under this discipline, even when hidden in the UI.
 SCHOOL_CONSULTATION_DISCIPLINE = 164
 DETAIL_PATH = re.compile(
@@ -248,14 +256,89 @@ def homework_tasks(data: object) -> tuple[list[dict], list[dict]]:
     return required, extra
 
 
+class RefreshLimit:
+    """Rolling limit shared by every route and restored after a service restart."""
+
+    def __init__(
+        self,
+        path: Path | None = None,
+        *,
+        clock=time.time,
+        on_pause: Callable[[], Awaitable[None]] | None = None,
+    ):
+        self.path = path
+        self.clock = clock
+        self.on_pause = on_pause
+        self.attempts: list[float] = []
+        self.paused_until = 0.0
+        if path is not None:
+            try:
+                state = json.loads(path.read_text(encoding="utf-8"))
+                attempts, until = state["attempts"], state["paused_until"]
+                if (
+                    not isinstance(attempts, list)
+                    or len(attempts) > REFRESH_LIMIT
+                    or any(
+                        type(t) not in (int, float) or not 0 <= t < 1e12 for t in [*attempts, until]
+                    )
+                ):
+                    raise ValueError
+                self.attempts = attempts
+                self.paused_until = until
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                logger.warning("Не удалось прочитать состояние лимита обновлений Фоксфорда.")
+
+    def paused(self) -> bool:
+        return self.clock() < self.paused_until
+
+    async def reserve(self) -> None:
+        # Called under the API lock. Failed and timed-out commands count too.
+        now = self.clock()
+        if now >= self.paused_until:
+            self.attempts = [stamp for stamp in self.attempts if stamp > now - REFRESH_WINDOW]
+            if len(self.attempts) < REFRESH_LIMIT:
+                self.attempts.append(now)
+                await self._save()
+                return
+            self.paused_until = now + REFRESH_PAUSE
+            await self._save()
+            logger.warning("Достигнут лимит обновлений Фоксфорда. Пауза на 30 минут.")
+            if self.on_pause is not None:
+                await self.on_pause()
+        raise UserError(
+            "FOXFORD_REFRESH_PAUSED",
+            "Фоксфорд вернул 403. Автообновление на паузе. "
+            "Откройте календарь в Яндекс Браузере и повторите запрос кнопкой.",
+        )
+
+    async def _save(self):
+        if self.path is not None:
+            data = json.dumps({"attempts": self.attempts, "paused_until": self.paused_until})
+            try:
+                await asyncio.to_thread(_write_private, self.path, data)
+            except OSError:
+                logger.warning("Лимит обновлений Фоксфорда действует только до перезапуска.")
+
+
 class FoxfordAPI:
     def __init__(
-        self, config: Config, client: httpx.AsyncClient, *, store=None, cookie_wait: float = 65
+        self,
+        config: Config,
+        client: httpx.AsyncClient,
+        *,
+        store=None,
+        cookie_wait: float = 65,
+        refresh: CookieRefresh | None = None,
+        refresh_limit: RefreshLimit | None = None,
     ):
         self.config = config
         self.client = client
         self.store = store if store is not None else FoxfordCookieStore()
         self.cookie_wait = cookie_wait
+        self.refresh = refresh
+        self.refresh_limit = refresh_limit if refresh_limit is not None else RefreshLimit()
         self._browser_cookies = None
         self._lock = asyncio.Lock()
 
@@ -341,47 +424,67 @@ class FoxfordAPI:
         if not (GROUP_URL.fullmatch(path) if html else api_path):
             raise invalid("Фоксфорд вернул неподдерживаемую ссылку на данные урока.")
         async with self._lock:
-            snapshot = await self._snapshot()
-            request = self._prepare(snapshot, ORIGIN + path)
-            if html:
-                request.headers["Accept"] = "text/html"
             try:
-                response = await self.client.send(request, stream=True, follow_redirects=False)
-                try:
-                    status = response.status_code
-                    if status == 401 or status in {301, 302, 303, 307, 308}:
-                        raise UserError(
-                            "FOXFORD_LOGIN",
-                            "Фоксфорд запросил повторный вход. Войдите в сайт в Яндекс Браузере.",
-                        )
-                    if status == 403:
-                        raise UserError(
-                            "FOXFORD_FORBIDDEN",
-                            "Фоксфорд отклонил API-запрос. Проверьте вход и доступ к сайту в Яндекс Браузере.",
-                        )
-                    if status != 200:
-                        raise UserError(
-                            "FOXFORD_HTTP",
-                            f"Не удалось получить данные Фоксфорда (HTTP {status}). Повторите запрос позже.",
-                        )
-                    expected_type = "text/html" if html else "application/json"
-                    if expected_type not in response.headers.get("Content-Type", "").lower():
-                        raise invalid(
-                            "Вместо данных Фоксфорд вернул страницу входа или проверки доступа."
-                        )
-                    body = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        body.extend(chunk)
-                        if len(body) > MAX_RESPONSE:
-                            raise invalid("Ответ Фоксфорда слишком большой.")
-                    return bytes(body)
-                finally:
-                    await response.aclose()
-            except httpx.HTTPError:
+                return await self._fetch(path, html)
+            except UserError as error:
+                if error.code != "FOXFORD_FORBIDDEN" or self.refresh is None:
+                    raise
+            await self.refresh_limit.reserve()
+            logger.info("Фоксфорд вернул 403. Запрашиваю обновление календаря в расширении.")
+            if not await self.refresh.request():
                 raise UserError(
-                    "FOXFORD_NETWORK",
-                    "Не удалось подключиться к Фоксфорду. Повторите запрос позже.",
-                ) from None
+                    "FOXFORD_FORBIDDEN",
+                    "Фоксфорд вернул 403. Расширение не подтвердило обновление. "
+                    "Откройте календарь в Яндекс Браузере и проверьте расширение ГерасиБота.",
+                )
+            logger.info("Расширение обновило календарь. Повторяю запрос Фоксфорда один раз.")
+            return await self._fetch(path, html)
+
+    async def _fetch(self, path: str, html: bool) -> bytes:
+        snapshot = await self._snapshot()
+        request = self._prepare(snapshot, ORIGIN + path)
+        if html:
+            request.headers["Accept"] = "text/html"
+        try:
+            response = await self.client.send(request, stream=True, follow_redirects=False)
+            try:
+                status = response.status_code
+                if status == 401 or status in {301, 302, 303, 307, 308}:
+                    raise UserError(
+                        "FOXFORD_LOGIN",
+                        "Фоксфорд запросил повторный вход. Войдите в сайт в Яндекс Браузере.",
+                    )
+                if status == 403:
+                    # Discard cookies from the rejected response even if the snapshot is unchanged.
+                    self._browser_cookies = None
+                    raise UserError(
+                        "FOXFORD_FORBIDDEN",
+                        "Фоксфорд отклонил запрос (403). Откройте календарь в Яндекс Браузере "
+                        "и проверьте доступ к сайту.",
+                    )
+                if status != 200:
+                    raise UserError(
+                        "FOXFORD_HTTP",
+                        f"Не удалось получить данные Фоксфорда (HTTP {status}). Повторите запрос позже.",
+                    )
+                expected_type = "text/html" if html else "application/json"
+                if expected_type not in response.headers.get("Content-Type", "").lower():
+                    raise invalid(
+                        "Вместо данных Фоксфорд вернул страницу входа или проверки доступа."
+                    )
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > MAX_RESPONSE:
+                        raise invalid("Ответ Фоксфорда слишком большой.")
+                return bytes(body)
+            finally:
+                await response.aclose()
+        except httpx.HTTPError:
+            raise UserError(
+                "FOXFORD_NETWORK",
+                "Не удалось подключиться к Фоксфорду. Повторите запрос позже.",
+            ) from None
 
     async def get_json(self, path: str) -> object:
         body = await self._get_body(path)

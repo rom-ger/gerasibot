@@ -112,6 +112,43 @@ class ChoreState:
                 self._changed(day)
                 self.db.execute("UPDATE days SET assignment=? WHERE day=?", (assignment, day))
 
+    def request_list(self, day, callback_id):
+        with self.db:
+            if not self._record(f"callback:{callback_id}"):
+                return
+            # Share the first delivery with the scheduler, including its retry window.
+            record = self.publication("list", day)
+            if record is None:
+                kind, period = "list", day
+            elif record["status"] in ("retry", "sending"):
+                return
+            elif record["status"] == "failed" and record["message_id"] is None:
+                # Retry only messages Telegram explicitly rejected, never uncertain sends.
+                self.db.execute(
+                    """UPDATE publications SET status='retry', retry_at=0
+                       WHERE status='failed' AND message_id IS NULL AND
+                       ((kind='list' AND period=?) OR (kind='task' AND period LIKE ?))""",
+                    (day, day + ":%"),
+                )
+                return
+            else:
+                kind, period = "list-summary", f"{day}:{callback_id}"
+            self.db.execute(
+                "INSERT INTO publications(kind, period, status) VALUES (?, ?, 'retry')",
+                (kind, period),
+            )
+
+    def pending_list_summaries(self, day, now):
+        return [
+            row["period"]
+            for row in self.db.execute(
+                """SELECT period FROM publications
+                   WHERE kind='list-summary' AND period LIKE ? AND status='retry' AND retry_at<=?
+                   ORDER BY rowid""",
+                (day + ":%", now),
+            )
+        ]
+
     def dirty_checklists(self):
         return [
             row["day"]

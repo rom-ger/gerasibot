@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call, patch
 
-from gerasibot.bot import run_bot
+from gerasibot.bot import BotHandler, run_bot
 from gerasibot.chore_rules import Chore
 from gerasibot.chores import Chores
 from gerasibot.config import Config, UserError
@@ -150,6 +150,137 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
             self.service.state.mark(MONDAY, item)
         await self.service.tick()
         self.assert_haiku(self.sent[notice]["text"], CHORES_POSITIVE)
+
+    async def test_only_parents_can_request_chores_in_the_private_menu(self):
+        self.set_time(MONDAY, "07:00")
+        handler = BotHandler(self.telegram, CONFIG, AsyncMock(), chores=self.service)
+
+        async def press(user, action, chat=None):
+            await handler.handle(
+                {
+                    "callback_query": {
+                        "id": str(user),
+                        "data": action,
+                        "from": {"id": user},
+                        "message": {"chat": chat or {"id": user, "type": "private"}},
+                    }
+                }
+            )
+
+        await press(CHILD, "chores_today")
+        await press(PARENT, "chores_today", {"id": CHAT, "type": "supergroup"})
+        await self.service.tick()
+        self.telegram.call.assert_not_awaited()
+        self.assertIsNone(self.service.state.publication("list", MONDAY))
+
+        for parent in (PARENT, MOTHER):
+            chat = {"id": parent, "type": "private"}
+            await handler.handle(
+                {"message": {"chat": chat, "from": {"id": parent}, "text": "/start"}}
+            )
+            rows = self.sent[self.sequence]["reply_markup"]["inline_keyboard"]
+            button = next(
+                row[0] for row in rows if row[0]["text"] == "Отправить список дел на сегодня"
+            )
+            self.service.changed.clear()
+            await press(parent, button["callback_data"])
+            self.assertEqual(self.telegram.call.await_args.args[0], "answerCallbackQuery")
+            self.assertTrue(self.service.changed.is_set())
+        await self.service.tick()
+        family = [p for p in self.sent.values() if p["chat_id"] == CHAT]
+        self.assertEqual(len(family), 1 + len(self.service.state.published_tasks(MONDAY)))
+        self.assertIn("Помолиться", self.sent[self.publication("task", f"{MONDAY}:pray")]["text"])
+
+    async def test_early_request_survives_restart_and_replaces_only_todays_scheduled_send(self):
+        self.set_time(MONDAY, "06:30")
+        self.service.request_list("early")
+        self.restart()
+        await self.service.tick()
+        header = self.publication("list", MONDAY)
+        self.assertEqual(self.service.state.checklist_pins(BOT), [header])
+        self.assertTrue(self.service.state.published_tasks(MONDAY))
+        self.restart()
+        self.service.request_list("early")  # Telegram redelivered the same callback.
+        self.telegram.call.reset_mock()
+        self.set_time(MONDAY, "08:00")
+        await self.service.tick()
+        self.telegram.call.assert_not_awaited()
+
+        tuesday = "2026-12-08"
+        self.set_time(tuesday, "07:59")
+        await self.service.tick()
+        self.assertIsNone(self.service.state.publication("list", tuesday))
+        self.set_time(tuesday, "08:00")
+        await self.service.tick()
+        self.assertNotEqual(header, self.publication("list", tuesday))
+
+    async def test_repeat_request_sends_one_snapshot_and_keeps_original_cards_active(self):
+        await self.service.tick()
+        header = self.publication("list", MONDAY)
+        prayer = self.publication("task", f"{MONDAY}:pray")
+        await self.click(prayer, f"mark:{MONDAY}:pray", "prayer")
+        await self.message(10, "Дело мамы: Вынести мусор", user=MOTHER)
+        self.set_time(MONDAY, "14:00")
+        original = set(self.sent)
+        self.service.request_list("afternoon")
+        await self.service.tick()
+        (snapshot,) = set(self.sent) - original
+        summary = self.sent[snapshot]
+        self.assertEqual(summary["chat_id"], CHAT)
+        self.assertEqual(summary["reply_parameters"]["message_id"], header)
+        self.assertEqual(summary["reply_markup"]["inline_keyboard"], [])
+        self.assertIn("✅ Помолиться", summary["text"])
+        self.assertIn("❌ Почитать Библию", summary["text"])
+        self.assertIn("⬜ Вынести мусор", summary["text"])
+        self.assertIn("⬜ Протереть все краны", summary["text"])
+        self.assertIn("Отмечено 1 из 15", summary["text"])
+        self.assertEqual(self.service.state.checklist_pins(BOT), [header])
+
+        homework = self.publication("task", f"{MONDAY}:homework")
+        await self.click(homework, f"mark:{MONDAY}:homework", "homework")
+        self.service.request_list("afternoon")
+        await self.service.tick()
+        self.assertEqual(set(self.sent), original | {snapshot})
+        self.assertEqual(summary, self.sent[snapshot])
+        self.assertIn("✅ Сделать школьную домашку", self.sent[homework]["text"])
+        self.service.request_list("later")
+        await self.service.tick()
+        (later,) = set(self.sent) - original - {snapshot}
+        self.assertIn("Отмечено 2 из 15", self.sent[later]["text"])
+
+    async def test_summary_retries_after_rate_limit_before_morning_without_reposting_cards(self):
+        self.set_time(MONDAY, "07:00")
+        self.service.request_list("first")
+        await self.service.tick()
+        cards = set(self.sent)
+        self.service.request_list("repeat")
+        self.telegram.call.side_effect = UserError("TELEGRAM_429", "rate limit", retry_after=60)
+        with self.assertLogs("gerasibot.chores", level="WARNING"):
+            await self.service.tick()
+        self.restart()
+        self.telegram.call.side_effect = self.telegram_call
+        await self.service.tick()
+        self.assertEqual(set(self.sent), cards)
+        self.set_time(MONDAY, "07:01")
+        await self.service.tick()
+        self.set_time(MONDAY, "08:00")
+        await self.service.tick()
+        (snapshot,) = set(self.sent) - cards
+        self.assertIn("⬜ Помолиться", self.sent[snapshot]["text"])
+        self.assertIn("⬜ Протереть все краны", self.sent[snapshot]["text"])
+
+    async def test_rejected_first_delivery_can_be_requested_again_as_cards(self):
+        self.set_time(MONDAY, "07:00")
+        self.service.request_list("first")
+        self.telegram.call.side_effect = UserError("TELEGRAM_403", "forbidden")
+        with self.assertLogs("gerasibot.chores", level="WARNING"):
+            await self.service.tick()
+        self.assertFalse(self.sent)
+        self.telegram.call.side_effect = self.telegram_call
+        self.service.request_list("retry")
+        await self.service.tick()
+        self.assertIsNotNone(self.publication("list", MONDAY))
+        self.assertIsNotNone(self.publication("task", f"{MONDAY}:pray"))
 
     async def test_only_the_list_header_is_pinned_and_replaced_after_restart(self):
         # A pre-existing checklist can have a manual pin despite no recorded bot pin.

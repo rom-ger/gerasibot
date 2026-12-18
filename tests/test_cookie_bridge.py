@@ -1,3 +1,4 @@
+import asyncio
 import json
 import stat
 import tempfile
@@ -15,6 +16,7 @@ from gerasibot.cookie_bridge import (
     MAX_BODY,
     TEMPLATE_DIR,
     BridgeSettings,
+    CookieRefresh,
     FoxfordCookieStore,
     cookie_bridge,
     make_handler,
@@ -172,13 +174,16 @@ class CookieStoreTests(unittest.TestCase):
         server.assert_not_called()
 
 
-class CookieReceiverTests(unittest.TestCase):
+class CookieReceiverTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.store = FoxfordCookieStore(Path(self.temporary.name) / "private")
         self.settings = BridgeSettings("a" * 43, "a" * 32)
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.settings, self.store))
+        self.refresh = CookieRefresh(timeout=2)
+        self.server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), make_handler(self.settings, self.store, self.refresh)
+        )
         self.thread = threading.Thread(
             target=lambda: self.server.serve_forever(poll_interval=0.01), daemon=True
         )
@@ -211,6 +216,53 @@ class CookieReceiverTests(unittest.TestCase):
         self.assertEqual(body, b"")
         self.assertEqual(headers["Access-Control-Allow-Origin"], self.settings.origin)
         self.assertEqual(self.store.load()["cookies"][0]["value"], "private-session")
+
+    async def test_only_authenticated_matching_result_finishes_refresh_after_save(self):
+        wait = asyncio.create_task(self.refresh.request())
+        await asyncio.sleep(0)
+        initial = json.dumps({**snapshot(), "can_refresh": True})
+        self.assertEqual(self.request(body=initial, Authorization="Bearer bad")[0], 403)
+        status, headers, body = await asyncio.to_thread(self.request, body=initial)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "application/json")
+        command = json.loads(body)
+        self.assertEqual(list(command), ["refresh_id"])
+        self.assertRegex(command["refresh_id"], r"^[a-f0-9]{32}$")
+        self.assertEqual(self.request(body=initial)[0], 204)
+        ack = {**snapshot([cookie(value="refreshed")]), **command, "refresh_ok": True}
+        for change in ({"refresh_id": "wrong"}, {"refresh_ok": 1}, {"cookies": [{}]}):
+            self.assertEqual(self.request(body=json.dumps({**ack, **change}))[0], 400)
+        await asyncio.sleep(0)
+        self.assertFalse(wait.done())
+        self.assertEqual(self.store.load()["cookies"][0]["value"], "private-session")
+        self.assertEqual(self.request(body=json.dumps(ack))[0], 204)
+        self.assertTrue(await wait)
+        self.assertEqual(self.store.load()["cookies"][0]["value"], "refreshed")
+        self.assertEqual(self.request(body=json.dumps(ack))[0], 400)
+
+    async def test_timeout_cancel_legacy_and_failed_refresh_do_not_leave_commands(self):
+        initial = json.dumps({**snapshot(), "can_refresh": True})
+        self.assertFalse(await CookieRefresh(timeout=0).request())
+        self.assertEqual(self.request(body=initial)[0], 204)
+        wait = asyncio.create_task(self.refresh.request())
+        await asyncio.sleep(0)
+        old = json.loads(self.request(body=initial)[2])
+        wait.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await wait
+        wait = asyncio.create_task(self.refresh.request())
+        await asyncio.sleep(0)
+        new = json.loads(self.request(body=initial)[2])
+        self.assertNotEqual(old, new)
+        late = {**snapshot(), **old, "refresh_ok": True}
+        self.assertEqual(self.request(body=json.dumps(late))[0], 400)
+        failure = {**snapshot(), **new, "refresh_ok": False}
+        self.assertEqual(self.request(body=json.dumps(failure))[0], 204)
+        self.assertFalse(await wait)
+        wait = asyncio.create_task(self.refresh.request())
+        await asyncio.sleep(0)
+        self.assertEqual(self.request(body=json.dumps(snapshot()))[0], 204)
+        self.assertFalse(await wait)
 
     def test_website_wrong_extension_wrong_token_and_wrong_host_cannot_write(self):
         changes = [

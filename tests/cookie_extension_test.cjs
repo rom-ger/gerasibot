@@ -26,6 +26,7 @@ async function main() {
   };
   const context = vm.createContext({
     chrome, navigator: {userAgent: "Yandex test agent"}, AbortSignal,
+    setTimeout: fn => setImmediate(fn),
     BRIDGE_CONFIG: {url: "http://127.0.0.1:8767/v1/cookies", token: "local-test-token"},
     importScripts(name) { assert.equal(name, "config.js"); },
     async fetch(url, options) { requests.push({url, options}); return {ok: true}; }
@@ -66,7 +67,62 @@ async function main() {
   assert.equal(alarms.at(-1).name, "foxford-cookie-change");
   chrome.runtime.onStartup.listeners[0]();
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(alarms.at(-1).options.periodInMinutes, 1);
+  assert.equal(alarms.at(-1).options.periodInMinutes, 0.5);
+
+  const calendar = "https://foxford.ru/elementary/dashboard/calendar";
+  const created = [];
+  const removed = [];
+  const refresh_id = "b".repeat(32);
+  let tab = {active: false, url: calendar + "?dateFrom=2026-12-14", status: "complete"};
+  chrome.tabs = {
+    async create(options) {
+      created.push({...options});
+      return {id: 42};
+    },
+    async get(id) {
+      assert.equal(id, 42);
+      if (!tab) throw new Error("tab closed");
+      cookies = [{name: "_fox_session", value: "after-refresh", domain: "foxford.ru"}];
+      return tab;
+    },
+    async remove(id) { removed.push(id); }
+  };
+  const posts = [];
+  context.fetch = async (url, options) => {
+    assert.equal(url, requests[0].url);
+    posts.push(JSON.parse(options.body));
+    // Even a second command in the completion response must not start a loop.
+    return {ok: true, status: 200, json: async () => ({refresh_id, url: "https://evil.test/"})};
+  };
+  await Promise.all([sync(), sync()]);
+  assert.deepEqual(created, [{url: calendar, active: false}]);
+  assert.deepEqual(removed, [42]);
+  assert.equal(posts.length, 2);
+  assert.equal(posts[0].can_refresh, true);
+  assert.equal(posts[0].cookies.length, 0);
+  assert.equal(posts[1].refresh_id, refresh_id);
+  assert.equal(posts[1].refresh_ok, true);
+  assert.equal(posts[1].cookies[0].value, "after-refresh");
+
+  tab = {active: true, url: calendar, status: "complete"};
+  await sync();
+  assert.equal(posts.at(-1).refresh_ok, true);
+  assert.deepEqual(removed, [42]);
+  tab = {active: false, url: "https://foxford.ru/courses/1", status: "complete"};
+  await sync();
+  assert.equal(posts.at(-1).refresh_ok, false);
+  assert.deepEqual(removed, [42]);
+  tab = null;
+  await sync();
+  assert.equal(posts.at(-1).refresh_ok, false);
+  assert.equal(chrome.lastStatus.ok, false);
+  tab = {active: false, url: calendar, status: "loading"};
+  await sync();
+  assert.equal(posts.at(-1).refresh_ok, false);
+  assert.deepEqual(removed, [42, 42]);
+  context.fetch = async () => ({ok: true, status: 200, json: async () => ({refresh_id: "bad"})});
+  await sync();
+  assert.equal(created.length, 5);
 
   // Network failures are visible without echoing cookies or credentials.
   context.fetch = async () => { throw new Error("private-session local-test-token"); };

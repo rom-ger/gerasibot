@@ -1,6 +1,7 @@
 """Local-only extension receiver. No Telegram or Codex access is needed here."""
 
 import argparse
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -260,7 +261,71 @@ class FoxfordCookieStore:
         return headers
 
 
-def make_handler(settings: BridgeSettings, store: FoxfordCookieStore):
+class CookieRefresh:
+    """One outstanding request, shared by the API event loop and bridge threads."""
+
+    def __init__(self, *, timeout: float = 65):
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._pending: asyncio.Future[bool] | None = None
+        self._identifier = None
+        self._issued = False
+        self._connected = False
+
+    async def request(self) -> bool:
+        # FoxfordAPI serializes requests, including the wait and retry.
+        pending = asyncio.get_running_loop().create_future()
+        with self._lock:
+            if self._pending is not None:
+                return False
+            self._pending = pending
+            self._identifier = secrets.token_hex(16)
+            self._issued = False
+        try:
+            return await asyncio.wait_for(pending, self._timeout)
+        except TimeoutError:
+            return False
+        finally:
+            with self._lock:
+                self._pending = None
+                self._identifier = None
+
+    def receive(self, store: FoxfordCookieStore, payload: dict) -> str | None:
+        with self._lock:
+            pending = self._pending
+            result = "refresh_id" in payload or "refresh_ok" in payload
+            if result and (
+                not self._issued
+                or not self._identifier
+                or payload.get("refresh_id") != self._identifier
+                or type(payload.get("refresh_ok")) is not bool
+            ):
+                raise ValueError("Unexpected refresh result")
+            # Persist the validated snapshot before waking the API client.
+            store.save(payload)
+            if not self._connected and payload.get("can_refresh") is True:
+                self._connected = True
+                logger.info("Подключено расширение Фоксфорда с поддержкой обновления при 403.")
+            if pending is None or not self._identifier:
+                return None
+            if not result:
+                if self._issued:
+                    return None
+                if payload.get("can_refresh") is True:
+                    self._issued = True
+                    return self._identifier
+                # Older extensions only synchronize cookies. Fail without waiting.
+            self._identifier = None
+
+            def finish():
+                if not pending.done():
+                    pending.set_result(payload.get("refresh_ok", False))
+
+            pending.get_loop().call_soon_threadsafe(finish)
+            return None
+
+
+def make_handler(settings: BridgeSettings, store: FoxfordCookieStore, refresh: CookieRefresh):
     class Handler(BaseHTTPRequestHandler):
         # Do not log request headers, paths, or exception details.
         def log_message(self, *_args) -> None:
@@ -270,9 +335,11 @@ def make_handler(settings: BridgeSettings, store: FoxfordCookieStore):
             super().setup()
             self.connection.settimeout(5)
 
-        def reply(self, status: int, *, cors: bool = False) -> None:
+        def reply(self, status: int, *, cors: bool = False, body: bytes = b"") -> None:
             self.send_response(status)
-            self.send_header("Content-Length", "0")
+            self.send_header("Content-Length", str(len(body)))
+            if body:
+                self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             if cors:
@@ -283,6 +350,8 @@ def make_handler(settings: BridgeSettings, store: FoxfordCookieStore):
                 # Compatibility with browsers using Private Network Access preflight.
                 self.send_header("Access-Control-Allow-Private-Network", "true")
             self.end_headers()
+            if body:
+                self.wfile.write(body)
             self.close_connection = True
 
         def trusted_origin(self) -> bool:
@@ -336,28 +405,36 @@ def make_handler(settings: BridgeSettings, store: FoxfordCookieStore):
                 body = self.rfile.read(length)
                 if len(body) != length:
                     raise ValueError
-                store.save(json.loads(body))
+                payload = json.loads(body)
+                if not isinstance(payload, dict):
+                    raise ValueError
+                command = refresh.receive(store, payload)
             except (ValueError, UnicodeError, RecursionError):
                 self.reply(400, cors=True)
                 return
             except OSError:
                 self.reply(500, cors=True)
                 return
-            self.reply(204, cors=True)
+            if command:
+                self.reply(200, cors=True, body=json.dumps({"refresh_id": command}).encode())
+            else:
+                self.reply(204, cors=True)
 
     return Handler
 
 
 @contextmanager
-def cookie_bridge(directory: Path = BRIDGE_DIR) -> Iterator[None]:
+def cookie_bridge(directory: Path = BRIDGE_DIR) -> Iterator[CookieRefresh | None]:
     """Start only when set up, and share the bot's lifetime; never bind to the LAN."""
     if not (directory / "bridge.json").exists():
-        yield
+        yield None
         return
     settings = BridgeSettings.load(directory)
+    refresh = CookieRefresh()
     try:
         server = ThreadingHTTPServer(
-            ("127.0.0.1", settings.port), make_handler(settings, FoxfordCookieStore(directory))
+            ("127.0.0.1", settings.port),
+            make_handler(settings, FoxfordCookieStore(directory), refresh),
         )
     except OSError:
         raise UserError(
@@ -370,7 +447,7 @@ def cookie_bridge(directory: Path = BRIDGE_DIR) -> Iterator[None]:
     thread.start()
     logger.info("Локальный мост cookies Фоксфорда включён на 127.0.0.1:%s.", settings.port)
     try:
-        yield
+        yield refresh
     finally:
         server.shutdown()
         server.server_close()

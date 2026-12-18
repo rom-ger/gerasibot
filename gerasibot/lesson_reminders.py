@@ -38,7 +38,7 @@ def reminder_delay(config: Config, moment: datetime, schedule=None, interval: fl
 
 
 async def process_lesson_reminders_once(
-    config: Config, schedules, *, state_dir=DAILY_STATE, clock=None
+    config: Config, schedules, *, state_dir=DAILY_STATE, clock=None, preload_paused=None
 ):
     clock = clock or (lambda: local_now(config))
     moment = clock().astimezone(ZoneInfo(config.timezone))
@@ -46,6 +46,9 @@ async def process_lesson_reminders_once(
         return None
     schedule = await asyncio.to_thread(schedules.store.load, moment.date())
     if schedule is None:
+        # Keep checking the local cache: a manual request can populate it during the pause.
+        if preload_paused is not None and preload_paused():
+            return None
         schedule = await schedules.get_schedule()
     for lesson, due, start in reminder_lessons(config, schedule):
         moment = clock().astimezone(ZoneInfo(config.timezone))
@@ -100,6 +103,7 @@ async def run_lesson_reminder_scheduler(
     clock=None,
     sleep=asyncio.sleep,
     interval: float = 30,
+    preload_paused=None,
 ):
     clock = clock or (lambda: local_now(config))
     alerted_day = None
@@ -107,7 +111,7 @@ async def run_lesson_reminder_scheduler(
         schedule = None
         try:
             schedule = await process_lesson_reminders_once(
-                config, schedules, state_dir=state_dir, clock=clock
+                config, schedules, state_dir=state_dir, clock=clock, preload_paused=preload_paused
             )
         except Exception as error:
             logger.error("Ошибка планировщика напоминаний об уроках.")

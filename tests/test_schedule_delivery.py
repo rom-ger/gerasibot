@@ -240,6 +240,13 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Нужен вход", str(error.exception))
         self.telegram.call.assert_not_awaited()
 
+    async def test_refresh_pause_does_not_duplicate_the_private_limit_notification(self):
+        publisher = self.make_publisher()
+        await publisher.report_error(
+            CONFIG.schedule_error_user_id, UserError("FOXFORD_REFRESH_PAUSED", "Пауза")
+        )
+        self.telegram.call.assert_not_awaited()
+
     async def test_date_rollover_never_publishes_previous_days_lessons(self):
         moment = [MORNING]
 

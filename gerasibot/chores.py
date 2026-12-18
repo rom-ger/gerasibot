@@ -143,6 +143,10 @@ class Chores:
     def close(self):
         self.state.close()
 
+    def request_list(self, callback_id):
+        self.state.request_list(self.now().date().isoformat(), callback_id)
+        self.changed.set()
+
     def mark_interactives(self, day: date):
         if "interactive" in expired_chores(day, self.now()):
             return
@@ -333,7 +337,7 @@ class Chores:
         reply_id = message.get("reply_to_message", {}).get("message_id")
         record = self.state.by_message(reply_id)
         day = sent_day
-        day_replies = {"list", "task", "parents"}
+        day_replies = {"list", "list-summary", "task", "parents"}
         if record and record["kind"] in day_replies | {"weekly"}:
             day = date.fromisoformat(record["period"].split(":", 1)[0])
         today = self.now().date()
@@ -378,13 +382,22 @@ class Chores:
         await self._announce_photos(now.timestamp())
         period = day.isoformat()
         dirty = self.state.dirty_checklists()
-        if now.time() >= self.config.chores_morning_time and period not in dirty:
+        if period not in dirty and (
+            now.time() >= self.config.chores_morning_time or self.state.publication("list", period)
+        ):
             dirty.append(period)
         for key in dirty:
             checklist_day = date.fromisoformat(key)
             await self._publish_list(checklist_day)
             if checklist_day != day:
                 await self._refresh_reminders(checklist_day)
+        for key in self.state.pending_list_summaries(period, now.timestamp()):
+            state = self.state.day(period)
+            sections = checklist(day, state["assignment"] if state else "")
+            text, _ = self._format_list(day, sections, self.state.marks(period))
+            await self._publish(
+                "list-summary", key, text, reply_to=self._list_message(period), once=True
+            )
         await self._refresh_reminders(day)
         monday = _monday(day)
         if day.weekday() == 6 and now.time() >= WEEKLY_TOTAL:
@@ -637,7 +650,7 @@ class Chores:
         if delivered:
             self.state.rendered(period, state["revision"] if state else 0)
 
-    async def _publish_legacy_list(self, day, sections, marks, revision):
+    def _format_list(self, day, sections, marks):
         period = day.isoformat()
         expired, retries = self._photo_deadlines(day, self.now())
         pending = self._pending_items(day, marks)
@@ -663,8 +676,12 @@ class Chores:
             )
         )
         text = _list_haiku("\n".join(lines), period, marks, total, expired, pending)
-        if await self._publish("list", period, text, keyboard):
-            self.state.rendered(period, revision)
+        return text, keyboard
+
+    async def _publish_legacy_list(self, day, sections, marks, revision):
+        text, keyboard = self._format_list(day, sections, marks)
+        if await self._publish("list", day.isoformat(), text, keyboard):
+            self.state.rendered(day.isoformat(), revision)
 
     async def _publish_week(self, monday):
         period = monday.isoformat()

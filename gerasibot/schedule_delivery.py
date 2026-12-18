@@ -140,6 +140,9 @@ class SchedulePublisher:
         return sent
 
     async def report_error(self, user_id: int, error: Exception) -> None:
+        if isinstance(error, UserError) and error.code == "FOXFORD_REFRESH_PAUSED":
+            # The transition to this pause already produced a private notification.
+            return
         try:
             await self.telegram.call(
                 "sendMessage", {"chat_id": user_id, "text": format_schedule_error(error)}

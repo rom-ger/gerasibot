@@ -7,8 +7,8 @@ import httpx
 
 from .chores import Chores
 from .config import SCHEDULE_BUTTON_TEXT, Config, UserError, load_environment
-from .cookie_bridge import cookie_bridge
-from .foxford_api import FoxfordAPI
+from .cookie_bridge import BRIDGE_DIR, CookieRefresh, cookie_bridge
+from .foxford_api import FoxfordAPI, RefreshLimit
 from .lesson_reminders import run_lesson_reminder_scheduler
 from .photo_requests import PhotoRequests
 from .progress_delivery import ProgressPublisher
@@ -21,13 +21,12 @@ from .schedule_delivery import (
 from .telegram import Telegram
 
 logger = logging.getLogger(__name__)
-KEYBOARD = {
-    "inline_keyboard": [
-        [{"text": SCHEDULE_BUTTON_TEXT, "callback_data": "foxford_schedule"}],
-        [{"text": "Задания на уроках за сегодня", "callback_data": "foxford_classwork"}],
-        [{"text": "Домашка за сегодня", "callback_data": "foxford_homework"}],
-    ]
-}
+FOXFORD_ROWS = [
+    [{"text": SCHEDULE_BUTTON_TEXT, "callback_data": "foxford_schedule"}],
+    [{"text": "Задания на уроках за сегодня", "callback_data": "foxford_classwork"}],
+    [{"text": "Домашка за сегодня", "callback_data": "foxford_homework"}],
+]
+CHORES_BUTTON = {"text": "Отправить список дел на сегодня", "callback_data": "chores_today"}
 
 
 class BotHandler:
@@ -88,10 +87,11 @@ class BotHandler:
                         },
                     )
                 return
-        # The Foxford menu only accepts private messages from administrators.
+        # The private menu is for administrators only.
         if (
             chat.get("type") != "private"
             or chat.get("id") == self.config.family_chat_id
+            or chat.get("id") != sender.get("id")
             or type(sender.get("id")) is not int
             or sender["id"] not in self.config.admin_ids
         ):
@@ -99,6 +99,16 @@ class BotHandler:
         if callback:
             chat_id = chat.get("id")
             action = callback.get("data")
+            if action == CHORES_BUTTON["callback_data"] and self.chores is not None:
+                self.chores.request_list(callback["id"])
+                await self.telegram.call(
+                    "answerCallbackQuery",
+                    {
+                        "callback_query_id": callback["id"],
+                        "text": "Отправлю список в семейный чат.",
+                    },
+                )
+                return
             key = (action, chat_id)
             supported = (
                 action in {"foxford_schedule", "foxford_classwork", "foxford_homework"}
@@ -123,12 +133,15 @@ class BotHandler:
                 self.deliveries[key] = asyncio.create_task(self._deliver(chat_id, action))
             return
         if message.get("text"):
+            rows = FOXFORD_ROWS.copy()
+            if self.chores is not None:
+                rows.append([CHORES_BUTTON])
             await self.telegram.call(
                 "sendMessage",
                 {
                     "chat_id": message["chat"]["id"],
-                    "text": "Расписание и отчёты отправляются в семейный чат. Для ручных отчётов учитываются уроки, с начала которых прошло 45 минут.",
-                    "reply_markup": KEYBOARD,
+                    "text": "Выберите, что отправить в семейный чат. Для ручных отчётов учитываются уроки, с начала которых прошло 45 минут.",
+                    "reply_markup": {"inline_keyboard": rows},
                 },
             )
 
@@ -194,15 +207,36 @@ class BotHandler:
             await self.progress.aclose()
 
 
-async def run_bot(config: Config) -> None:
+async def notify_refresh_pause(telegram: Telegram, config: Config) -> None:
+    try:
+        await telegram.call(
+            "sendMessage",
+            {
+                "chat_id": config.schedule_error_user_id,
+                "text": (
+                    "Фоксфорд снова вернул 403. За последние 15 минут бот уже трижды "
+                    "запрашивал обновление календаря. Приостанавливаю автообновление на 30 минут. "
+                    "Можно открыть календарь в Яндекс Браузере и повторить запрос кнопкой."
+                ),
+            },
+        )
+    except UserError:
+        logger.error("Не удалось отправить личное уведомление о паузе Фоксфорда.")
+
+
+async def run_bot(config: Config, refresh: CookieRefresh | None = None) -> None:
     config.require_token()
     config.require_family_settings()
     async with (
         httpx.AsyncClient() as client,
         httpx.AsyncClient(follow_redirects=False) as api_client,
     ):
-        foxford = FoxfordAPI(config, api_client)
         telegram = Telegram(config.token, client)
+        refresh_limit = RefreshLimit(
+            BRIDGE_DIR / "refresh-limit.json",
+            on_pause=lambda: notify_refresh_pause(telegram, config),
+        )
+        foxford = FoxfordAPI(config, api_client, refresh=refresh, refresh_limit=refresh_limit)
         me = await telegram.call("getMe")
         webhook = await telegram.call("getWebhookInfo")
         if webhook.get("url"):
@@ -251,7 +285,11 @@ async def run_bot(config: Config) -> None:
         handler = BotHandler(telegram, config, publisher, progress, photos, chores)
         schedulers = [
             asyncio.create_task(run_daily_scheduler(config, publisher, progress=progress)),
-            asyncio.create_task(run_lesson_reminder_scheduler(config, publisher)),
+            asyncio.create_task(
+                run_lesson_reminder_scheduler(
+                    config, publisher, preload_paused=refresh_limit.paused
+                )
+            ),
         ]
         if chores is not None:
             schedulers.append(asyncio.create_task(chores.run()))
@@ -308,11 +346,11 @@ async def run_bot(config: Config) -> None:
 
 async def _main() -> None:
     config = Config.from_env()
-    with cookie_bridge():
-        await _run_until_stopped(config)
+    with cookie_bridge() as refresh:
+        await _run_until_stopped(config, refresh)
 
 
-async def _run_until_stopped(config: Config) -> None:
+async def _run_until_stopped(config: Config, refresh: CookieRefresh | None = None) -> None:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     installed = []
@@ -322,7 +360,7 @@ async def _run_until_stopped(config: Config) -> None:
             installed.append(event)
         except NotImplementedError:
             pass
-    task = asyncio.create_task(run_bot(config))
+    task = asyncio.create_task(run_bot(config, refresh))
     stopping = asyncio.create_task(stop.wait())
     try:
         done, _ = await asyncio.wait({task, stopping}, return_when=asyncio.FIRST_COMPLETED)

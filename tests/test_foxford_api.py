@@ -11,11 +11,13 @@ from zoneinfo import ZoneInfo
 import httpx
 from test_cookie_bridge import cookie, snapshot
 
+from gerasibot.bot import notify_refresh_pause
 from gerasibot.config import Config, UserError
 from gerasibot.cookie_bridge import FoxfordCookieStore
 from gerasibot.day_schedule import DayScheduleStore, classwork_due
 from gerasibot.foxford_api import (
     FoxfordAPI,
+    RefreshLimit,
     classwork_counts,
     homework_tasks,
     parse_calendar,
@@ -383,6 +385,160 @@ class FoxfordClientTests(unittest.IsolatedAsyncioTestCase):
 
     def api(self, client):
         return FoxfordAPI(CONFIG, client, store=self.store, cookie_wait=0)
+
+    async def test_refresh_limit_shared_across_routes_one_alert_and_manual_access(self):
+        clock = Mock(return_value=1000)
+        telegram = AsyncMock()
+        refresh = Mock(request=AsyncMock(return_value=True))
+        blocked = True
+
+        def responder(request):
+            return httpx.Response(403) if blocked else httpx.Response(200, json=fixture("calendar"))
+
+        async with self.client(responder) as client:
+            api = FoxfordAPI(
+                CONFIG,
+                client,
+                store=self.store,
+                refresh=refresh,
+                refresh_limit=RefreshLimit(
+                    clock=clock, on_pause=lambda: notify_refresh_pause(telegram, CONFIG)
+                ),
+            )
+            lesson = parse_calendar(fixture("calendar"), CONFIG, DAY)["lessons"][:1]
+            for operation in (
+                api.schedule(DAY),
+                api.progress(DAY, "classwork", lesson),
+                api.progress(DAY, "homework", lesson),
+            ):
+                with self.assertRaises(UserError) as error:
+                    await operation
+                self.assertEqual(error.exception.code, "FOXFORD_FORBIDDEN")
+            self.assertFalse(api.refresh_limit.paused())
+            telegram.call.assert_not_awaited()
+            clock.return_value = 1100
+            with self.assertLogs("gerasibot.foxford_api", level="WARNING"):
+                errors = await asyncio.gather(
+                    api.schedule(DAY), api.schedule(DAY), return_exceptions=True
+                )
+            self.assertTrue(all(e.code == "FOXFORD_REFRESH_PAUSED" for e in errors))
+            self.assertTrue(api.refresh_limit.paused())
+            self.assertEqual(refresh.request.await_count, 3)
+            self.assertEqual(len(self.requests), 8)
+            telegram.call.assert_awaited_once()
+            method, alert = telegram.call.call_args.args
+            self.assertEqual(method, "sendMessage")
+            self.assertEqual(alert["chat_id"], CONFIG.schedule_error_user_id)
+            self.assertIn("30 минут", alert["text"])
+            blocked = False
+            self.assertEqual((await api.schedule(DAY))["status"], "ok")
+            blocked = True
+            clock.return_value = 2899
+            with self.assertRaises(UserError) as error:
+                await api.schedule(DAY)
+            self.assertEqual(error.exception.code, "FOXFORD_REFRESH_PAUSED")
+            self.assertEqual(refresh.request.await_count, 3)
+            telegram.call.assert_awaited_once()
+            clock.return_value = 2900
+            self.assertFalse(api.refresh_limit.paused())
+            with self.assertRaises(UserError):
+                await api.schedule(DAY)
+            self.assertEqual(refresh.request.await_count, 4)
+
+    async def test_rolling_window_counts_timeouts_and_expires_each_attempt_individually(self):
+        clock = Mock()
+        refresh = Mock(request=AsyncMock(return_value=False))
+        notify = AsyncMock()
+        async with self.client(lambda request: httpx.Response(403)) as client:
+            api = FoxfordAPI(
+                CONFIG,
+                client,
+                store=self.store,
+                refresh=refresh,
+                refresh_limit=RefreshLimit(clock=clock, on_pause=notify),
+            )
+            for moment in (0, 60, 120, 900):
+                clock.return_value = moment
+                with self.assertRaises(UserError) as error:
+                    await api.schedule(DAY)
+                self.assertEqual(error.exception.code, "FOXFORD_FORBIDDEN")
+            self.assertEqual(refresh.request.await_count, 4)
+            notify.assert_not_awaited()
+            for moment in (901, 2701, 2702, 2703, 2704):
+                clock.return_value = moment
+                with self.assertRaises(UserError):
+                    await api.schedule(DAY)
+            self.assertEqual(refresh.request.await_count, 7)
+            self.assertEqual(notify.await_count, 2)
+
+    async def test_restart_preserves_attempts_and_pause_without_another_alert(self):
+        state = Path(self.temp.name) / "refresh-limit.json"
+        notify = AsyncMock()
+        clock = Mock(return_value=1000)
+        for _ in range(3):
+            await RefreshLimit(state, clock=clock, on_pause=notify).reserve()
+        with self.assertRaises(UserError):
+            await RefreshLimit(state, clock=clock, on_pause=notify).reserve()
+        restarted = RefreshLimit(state, clock=clock, on_pause=notify)
+        self.assertTrue(restarted.paused())
+        with self.assertRaises(UserError):
+            await restarted.reserve()
+        notify.assert_awaited_once()
+        clock.return_value += 1800
+        self.assertFalse(restarted.paused())
+        await restarted.reserve()
+        self.assertEqual(json.loads(state.read_text())["attempts"], [2800])
+
+    async def test_403_retries_only_rejected_lesson_with_new_browser_cookies(self):
+        lessons = parse_calendar(fixture("calendar"), CONFIG, DAY)["lessons"][:2]
+
+        def responder(request):
+            if len(self.requests) == 2:
+                return httpx.Response(403, headers={"Set-Cookie": "_fox_session=blocked; Path=/"})
+            return httpx.Response(200, json=colored_classwork())
+
+        async def update():
+            self.store.save(snapshot([cookie(value="new"), cookie("_csrf_token", "new-csrf")]))
+            return True
+
+        refresh = Mock(request=AsyncMock(side_effect=update))
+        async with self.client(responder) as client:
+            api = FoxfordAPI(CONFIG, client, store=self.store, refresh=refresh)
+            result = await api.progress(DAY, "classwork", lessons)
+        self.assertEqual(len(result["lessons"]), 2)
+        refresh.request.assert_awaited_once()
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(self.requests[1].url, self.requests[2].url)
+        self.assertNotEqual(self.requests[0].url, self.requests[1].url)
+        self.assertIn("_fox_session=new", self.requests[2].headers["Cookie"])
+        self.assertNotIn("blocked", self.requests[2].headers["Cookie"])
+        self.assertEqual(self.requests[2].headers["X-Csrf-Token"], "new-csrf")
+
+    async def test_refresh_is_bounded_and_only_for_403(self):
+        for status, refreshed, calls, code in [
+            (403, True, 2, "FOXFORD_FORBIDDEN"),
+            (403, False, 1, "FOXFORD_FORBIDDEN"),
+            (401, True, 1, "FOXFORD_LOGIN"),
+            (302, True, 1, "FOXFORD_LOGIN"),
+            (500, True, 1, "FOXFORD_HTTP"),
+        ]:
+            self.requests.clear()
+            refresh = Mock(request=AsyncMock(return_value=refreshed))
+            async with self.client(
+                lambda request, status=status: httpx.Response(
+                    status, headers={"Set-Cookie": "_fox_session=blocked; Path=/"}
+                )
+            ) as client:
+                api = FoxfordAPI(CONFIG, client, store=self.store, refresh=refresh)
+                with (
+                    self.subTest(status=status, refreshed=refreshed),
+                    self.assertRaises(UserError) as error,
+                ):
+                    await api.schedule(DAY)
+                self.assertEqual(error.exception.code, code)
+            self.assertEqual(len(self.requests), calls)
+            self.assertEqual(refresh.request.await_count, int(status == 403))
+            self.assertNotIn("blocked", self.requests[-1].headers["Cookie"])
 
     async def test_schedule_requests_only_target_date_with_current_session(self):
         async with self.client(

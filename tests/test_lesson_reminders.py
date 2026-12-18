@@ -210,6 +210,32 @@ class LessonReminderTests(unittest.IsolatedAsyncioTestCase):
         self.schedules.report_error.assert_awaited_once()
         self.schedules.telegram.call.assert_not_awaited()
 
+    async def test_pause_skips_network_but_uses_manual_cache_and_resumes_preload(self):
+        self.schedules.store.load.side_effect = [None, None, SCHEDULE, None]
+        paused = Mock(side_effect=[True, True, False])
+        steps = 0
+
+        async def advance(seconds):
+            nonlocal steps
+            steps += 1
+            if steps < 4:
+                self.schedules.get_schedule.assert_not_awaited()
+            else:
+                raise asyncio.CancelledError
+
+        with self.assertRaises(asyncio.CancelledError):
+            await run_lesson_reminder_scheduler(
+                CONFIG,
+                self.schedules,
+                state_dir=self.directory,
+                clock=lambda: self.moment,
+                sleep=advance,
+                preload_paused=paused,
+            )
+        self.schedules.get_schedule.assert_awaited_once()
+        self.schedules.telegram.call.assert_awaited_once()
+        self.schedules.report_error.assert_not_awaited()
+
 
 class ReminderClockTests(unittest.TestCase):
     def test_sleep_aligns_with_preload_and_lesson_in_local_timezone(self):
