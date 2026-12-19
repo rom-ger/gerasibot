@@ -255,7 +255,7 @@ async def run_bot(config: Config, refresh: CookieRefresh | None = None) -> None:
         browser_lock = asyncio.Lock()
 
         publisher = SchedulePublisher(
-            telegram, config, foxford.schedule, browser_lock, cache_source="api"
+            telegram, config, foxford.schedule, browser_lock, bot_id=me["id"], cache_source="api"
         )
         photos = PhotoRequests(telegram, config)
         await photos.start()

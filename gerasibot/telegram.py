@@ -101,13 +101,18 @@ async def pin_message(telegram: Telegram, chat_id: int, message_id: int | None) 
         logger.warning("Не удалось закрепить сообщение: Telegram не вернул ID сообщения.")
         return False
     try:
-        await telegram.call(
+        pinned = await telegram.call(
             "pinChatMessage",
             {"chat_id": chat_id, "message_id": message_id, "disable_notification": True},
         )
     except UserError as error:
         logger.warning(
             "Не удалось закрепить сообщение %s в чате %s (%s).", message_id, chat_id, error.code
+        )
+        return False
+    if pinned is not True:
+        logger.warning(
+            "Telegram не подтвердил закрепление сообщения %s в чате %s.", message_id, chat_id
         )
         return False
     return True

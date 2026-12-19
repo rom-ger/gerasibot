@@ -84,6 +84,7 @@ class SchedulePublisher:
         *,
         clock=None,
         store=None,
+        bot_id: int = 0,
         cache_source: str | None = None,
     ):
         self.telegram = telegram
@@ -92,7 +93,7 @@ class SchedulePublisher:
         self.browser_lock = browser_lock
         self.clock = clock or (lambda: local_now(config))
         self.jobs = AccountRequests(self._publish, config.cooldown)
-        self.store = store if store is not None else DayScheduleStore(config)
+        self.store = store if store is not None else DayScheduleStore(config, bot_id=bot_id)
         self.cache_source = cache_source
         self._schedule_lock = asyncio.Lock()
 
@@ -136,8 +137,30 @@ class SchedulePublisher:
             raise UserError("SCHEDULE_FAILED", "Внутренняя ошибка. Попробуйте позже.") from None
         logger.info("Сообщение с расписанием отправлено в семейную группу.")
         message_id = sent.get("message_id") if isinstance(sent, dict) else None
-        await pin_message(self.telegram, self.config.family_chat_id, message_id)
+        if await pin_message(self.telegram, self.config.family_chat_id, message_id):
+            await self._replace_previous_pins(message_id)
         return sent
+
+    async def _replace_previous_pins(self, message_id: int) -> None:
+        try:
+            previous = await asyncio.to_thread(self.store.record_pin, message_id)
+        except OSError:
+            logger.warning("Не удалось сохранить закрепление расписания %s.", message_id)
+            return
+        for old_id in previous:
+            try:
+                removed = await self.telegram.call(
+                    "unpinChatMessage",
+                    {"chat_id": self.config.family_chat_id, "message_id": old_id},
+                )
+                if removed is True:
+                    await asyncio.to_thread(self.store.remove_pin, old_id)
+                else:
+                    logger.warning("Telegram не подтвердил открепление расписания %s.", old_id)
+            except UserError as error:
+                logger.warning("Не удалось открепить расписание %s (%s).", old_id, error.code)
+            except OSError:
+                logger.warning("Не удалось сохранить открепление расписания %s.", old_id)
 
     async def report_error(self, user_id: int, error: Exception) -> None:
         if isinstance(error, UserError) and error.code == "FOXFORD_REFRESH_PAUSED":

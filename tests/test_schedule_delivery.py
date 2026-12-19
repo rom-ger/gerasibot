@@ -7,13 +7,14 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, call
 from zoneinfo import ZoneInfo
 
 from test_schedule import CONFIG, SCHEDULE
 
 from gerasibot.bot import BotHandler
 from gerasibot.config import UserError
+from gerasibot.day_schedule import DayScheduleStore
 from gerasibot.schedule_delivery import (
     SchedulePublisher,
     claim_daily,
@@ -106,10 +107,15 @@ class DailySchedulerClockTests(unittest.TestCase):
 
 
 class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
     def make_publisher(self, telegram=None, inspect=None, clock=None):
         self.telegram = telegram if telegram is not None else AsyncMock()
         if telegram is None:
-            self.telegram.call.return_value = {"message_id": 10}
+            self.telegram.call.side_effect = lambda method, params: (
+                {"message_id": 10} if method == "sendMessage" else True
+            )
         self.inspect = inspect if inspect is not None else AsyncMock(return_value=SCHEDULE)
         self.publisher = SchedulePublisher(
             self.telegram,
@@ -117,7 +123,7 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.inspect,
             asyncio.Lock(),
             clock=clock or (lambda: MORNING),
-            store=Mock(load=Mock(return_value=None)),
+            store=DayScheduleStore(CONFIG, self.directory, bot_id=101),
         )
         return self.publisher
 
@@ -322,6 +328,81 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 ["sendMessage", "pinChatMessage"],
             )
             self.assertEqual(self.telegram.call.await_args.args[1]["message_id"], 10)
+
+    async def test_new_pin_replaces_only_this_bots_schedule_in_this_chat_after_restart(self):
+        publisher = self.make_publisher()
+        await publisher.request()
+        await publisher.aclose()
+        other_chat = replace(CONFIG, family_chat_id=-555)
+        DayScheduleStore(other_chat, self.directory, bot_id=101).record_pin(8)
+        DayScheduleStore(CONFIG, self.directory, bot_id=102).record_pin(9)
+
+        publisher = self.make_publisher()
+        self.telegram.call.side_effect = [{"message_id": 11}, True, True]
+        await process_daily_once(CONFIG, publisher, state_dir=self.directory / "inbox", now=MORNING)
+        self.assertEqual(
+            [item.args[0] for item in self.telegram.call.await_args_list],
+            ["sendMessage", "pinChatMessage", "unpinChatMessage"],
+        )
+        self.assertEqual(self.telegram.call.await_args_list[1].args[1]["message_id"], 11)
+        self.telegram.call.assert_called_with(
+            "unpinChatMessage", {"chat_id": CONFIG.family_chat_id, "message_id": 10}
+        )
+
+    async def test_failed_pin_keeps_previous_schedule_for_next_success(self):
+        publisher = self.make_publisher()
+        await publisher.request()
+        self.telegram.call.reset_mock()
+        self.telegram.call.side_effect = [
+            {"message_id": 11},
+            UserError("TELEGRAM_400", "Недостаточно прав."),
+            {"message_id": 12},
+            False,
+            {"message_id": 13},
+            True,
+            True,
+        ]
+        with self.assertLogs("gerasibot.telegram", level="WARNING"):
+            await publisher.request()
+            await publisher.request()
+        self.assertEqual(self.telegram.call.await_count, 4)
+        await publisher.request()
+        self.telegram.call.assert_called_with(
+            "unpinChatMessage", {"chat_id": CONFIG.family_chat_id, "message_id": 10}
+        )
+
+    async def test_failed_unpin_is_retried_until_success_and_then_forgotten(self):
+        publisher = self.make_publisher()
+        await publisher.request()
+        self.telegram.call.side_effect = [
+            {"message_id": 11},
+            True,
+            UserError("TELEGRAM_NETWORK", "Ошибка связи."),
+        ]
+        with self.assertLogs("gerasibot.schedule_delivery", level="WARNING"):
+            self.assertEqual(await publisher.request(), {"message_id": 11})
+        await publisher.aclose()
+
+        publisher = self.make_publisher()
+        self.telegram.call.side_effect = [
+            {"message_id": 12},
+            True,
+            True,
+            True,
+            {"message_id": 13},
+            True,
+            True,
+        ]
+        await publisher.request()
+        await publisher.request()
+        self.assertEqual(
+            [
+                params["message_id"]
+                for (method, params), _ in self.telegram.call.await_args_list
+                if method == "unpinChatMessage"
+            ],
+            [10, 11, 12],
+        )
 
     async def test_daily_schedule_is_sent_even_when_pinning_fails(self):
         publisher = self.make_publisher()

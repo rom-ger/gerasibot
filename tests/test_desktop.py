@@ -218,7 +218,7 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
         async def call(method, params=None):
             nonlocal updates_sent
             if method == "getMe":
-                return {"username": "test_bot"}
+                return {"id": 101, "username": "test_bot"}
             if method == "getWebhookInfo":
                 return {"url": ""}
             if method == "getChat":
@@ -263,7 +263,10 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
                 "gerasibot.schedule_delivery.local_now",
                 return_value=datetime.fromisoformat("2026-12-04T09:00:00+03:00"),
             ),
-            patch("gerasibot.schedule_delivery.DayScheduleStore", return_value=Mock()),
+            patch(
+                "gerasibot.schedule_delivery.DayScheduleStore",
+                return_value=Mock(record_pin=Mock(return_value=[])),
+            ),
             patch("gerasibot.desktop.queue_message", new_callable=AsyncMock) as queue,
         ):
             with self.assertRaises(asyncio.CancelledError):

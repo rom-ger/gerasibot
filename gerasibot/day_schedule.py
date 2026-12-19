@@ -51,11 +51,26 @@ def classwork_due(config: Config, schedule: dict) -> datetime | None:
 
 
 class DayScheduleStore:
-    def __init__(self, config: Config, directory: Path | None = None):
+    def __init__(self, config: Config, directory: Path | None = None, *, bot_id: int = 0):
         self.config = config
         # Retain today's old timetable for scheduler deadlines during the API migration.
         # SchedulePublisher refreshes it from the API before using it for a report.
         self.directory = directory if directory is not None else ROOT / ".local" / "day-schedules"
+        self.pin_directory = self.directory / f"pins-{bot_id}-{config.family_chat_id}"
+
+    def record_pin(self, message_id: int) -> list[int]:
+        """Track the new pin before returning older pins still awaiting removal."""
+        self.pin_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        (self.pin_directory / str(message_id)).touch(mode=0o600)
+        pins = {
+            int(path.name)
+            for path in self.pin_directory.iterdir()
+            if path.name.isascii() and path.name.isdecimal()
+        }
+        return sorted(pins - {0, message_id})
+
+    def remove_pin(self, message_id: int) -> None:
+        (self.pin_directory / str(message_id)).unlink(missing_ok=True)
 
     def load(self, day) -> dict | None:
         value = read_result(self.directory / f"{day.isoformat()}.json")
