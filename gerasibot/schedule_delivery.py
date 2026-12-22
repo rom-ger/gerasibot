@@ -4,8 +4,9 @@ import asyncio
 import json
 import logging
 import os
+from collections.abc import Callable
 from contextlib import suppress
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -86,6 +87,7 @@ class SchedulePublisher:
         store=None,
         bot_id: int = 0,
         cache_source: str | None = None,
+        is_holiday: Callable[[date], bool] | None = None,
     ):
         self.telegram = telegram
         self.config = config
@@ -95,14 +97,17 @@ class SchedulePublisher:
         self.jobs = AccountRequests(self._publish, config.cooldown)
         self.store = store if store is not None else DayScheduleStore(config, bot_id=bot_id)
         self.cache_source = cache_source
+        self.is_holiday = is_holiday or (lambda day: False)
         self._schedule_lock = asyncio.Lock()
 
     def today(self):
         return self.clock().astimezone(ZoneInfo(self.config.timezone)).date()
 
-    async def request(self):
+    async def request(self, *, manual: bool = True):
         require_weekday(self.clock().astimezone(ZoneInfo(self.config.timezone)))
-        return await self.jobs.request()
+        if not manual and self.is_holiday(self.today()):
+            return {"deferred": True}
+        return await self.jobs.request(manual=manual)
 
     async def get_schedule(self, *, refresh: bool = False) -> dict:
         async with self._schedule_lock:
@@ -125,6 +130,8 @@ class SchedulePublisher:
     async def _publish(self) -> dict:
         try:
             result = await self.get_schedule(refresh=True)
+            if not self.jobs.manual_requested and self.is_holiday(self.today()):
+                return {"deferred": True}
             text = format_schedule(result, self.config)
             sent = await self.telegram.call(
                 "sendMessage", {"chat_id": self.config.family_chat_id, "text": text}
@@ -184,11 +191,14 @@ async def process_daily_once(
     state_dir: Path = DAILY_STATE,
     now: datetime | None = None,
 ) -> bool:
-    receipt = await asyncio.to_thread(claim_daily, config, state_dir=state_dir, now=now)
+    moment = (now or local_now(config)).astimezone(ZoneInfo(config.timezone))
+    if publisher.is_holiday(moment.date()):
+        return False
+    receipt = await asyncio.to_thread(claim_daily, config, state_dir=state_dir, now=moment)
     if receipt is None:
         return False
     try:
-        await publisher.request()
+        result = await publisher.request(manual=False)
     except asyncio.CancelledError:
         # Keep status=working: Telegram might already have accepted the send.
         raise
@@ -202,6 +212,9 @@ async def process_daily_once(
             logger.error("Не удалось записать статус ошибки утреннего расписания.")
         await publisher.report_error(config.schedule_error_user_id, error)
     else:
+        if isinstance(result, dict) and result.get("deferred"):
+            await asyncio.to_thread(receipt.unlink)
+            return False
         try:
             await asyncio.to_thread(finish_daily, receipt, "sent")
         except OSError:
@@ -266,12 +279,14 @@ async def process_progress_once(
     now: datetime | None = None,
 ):
     moment = (now or local_now(config)).astimezone(ZoneInfo(config.timezone))
-    if moment.weekday() >= 5:
+    if moment.weekday() >= 5 or schedules.is_holiday(moment.date()):
         return
     cached = await asyncio.to_thread(schedules.store.load, moment.date())
     class_due = classwork_due(config, cached) if cached is not None else None
     homework_due = datetime.combine(moment.date(), time(17, 30), tzinfo=moment.tzinfo)
     for kind, due in (("classwork", class_due), ("homework", homework_due)):
+        if schedules.is_holiday(moment.date()):
+            return
         if due is None:
             continue
         receipt = await asyncio.to_thread(

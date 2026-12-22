@@ -2,9 +2,11 @@
 
 import json
 import sqlite3
+from datetime import date
 from pathlib import Path
 
 from .cookie_bridge import _private_directory
+from .holidays import Holiday
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS days (
@@ -13,6 +15,13 @@ CREATE TABLE IF NOT EXISTS days (
 );
 CREATE TABLE IF NOT EXISTS marks (
     day TEXT NOT NULL, item TEXT NOT NULL, PRIMARY KEY (day, item)
+);
+CREATE TABLE IF NOT EXISTS holidays (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, start TEXT NOT NULL, end TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS holiday_lists (day TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS holiday_prompts (
+    parent INTEGER PRIMARY KEY, message_id INTEGER NOT NULL, holiday_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS grades (day TEXT PRIMARY KEY, grade TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS no_bonus (week TEXT PRIMARY KEY);
@@ -69,6 +78,63 @@ class ChoreState:
 
     def first_day(self):
         return self.db.execute("SELECT MIN(day) FROM days").fetchone()[0]
+
+    def holidays(self) -> dict[int, Holiday]:
+        return {
+            row["id"]: Holiday(date.fromisoformat(row["start"]), date.fromisoformat(row["end"]))
+            for row in self.db.execute("SELECT * FROM holidays ORDER BY start")
+        }
+
+    def is_holiday(self, day: str, today: str) -> bool:
+        # Later edits to the calendar must not change yesterday's checklist or grade.
+        if day < today:
+            query = "SELECT 1 FROM holiday_lists WHERE day=?"
+        else:
+            query = "SELECT 1 FROM holidays WHERE ? BETWEEN start AND end"
+        return self.db.execute(query, (day,)).fetchone() is not None
+
+    def remember_holiday(self, today: str):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO holiday_lists VALUES (?)", (today,))
+
+    def change_holidays(self, today: str, periods: list[Holiday], *, replace_id=None):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            before = self.is_holiday(today, today)
+            # A replacement gets a new ID so an old button cannot delete a parent's edit.
+            if replace_id is not None:
+                deleted = self.db.execute("DELETE FROM holidays WHERE id=?", (replace_id,))
+                if not deleted.rowcount:
+                    raise ValueError("Эту запись уже изменили или удалили.")
+            for period in periods:
+                start, end = period.start.isoformat(), period.end.isoformat()
+                conflict = self.db.execute(
+                    "SELECT * FROM holidays WHERE start<=? AND end>=?", (end, start)
+                ).fetchone()
+                if conflict:
+                    other = Holiday(
+                        date.fromisoformat(conflict["start"]), date.fromisoformat(conflict["end"])
+                    )
+                    raise ValueError(f"Даты {period} пересекаются с каникулами {other}.")
+                self.db.execute("INSERT INTO holidays(start, end) VALUES (?, ?)", (start, end))
+            after = self.is_holiday(today, today)
+            if after != before:
+                if after:
+                    self.db.execute("INSERT OR IGNORE INTO holiday_lists VALUES (?)", (today,))
+                else:
+                    self.db.execute("DELETE FROM holiday_lists WHERE day=?", (today,))
+                self._changed(today)
+
+    def holiday_prompt(self, parent):
+        return self.db.execute("SELECT * FROM holiday_prompts WHERE parent=?", (parent,)).fetchone()
+
+    def set_holiday_prompt(self, parent, message_id=None, holiday_id=None):
+        with self.db:
+            self.db.execute("DELETE FROM holiday_prompts WHERE parent=?", (parent,))
+            if message_id is not None:
+                self.db.execute(
+                    "INSERT INTO holiday_prompts VALUES (?, ?, ?)", (parent, message_id, holiday_id)
+                )
 
     def _record(self, event):
         return self.db.execute("INSERT OR IGNORE INTO events VALUES (?)", (event,)).rowcount

@@ -419,7 +419,7 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.telegram.call.await_count, 2)
 
     async def test_uncertain_telegram_delivery_is_not_retried_automatically(self):
-        publisher = AsyncMock()
+        publisher = AsyncMock(is_holiday=lambda day: False)
         publisher.request.side_effect = UserError("TELEGRAM_NETWORK", "Сеть недоступна.")
         with tempfile.TemporaryDirectory() as temp:
             inbox = Path(temp)
@@ -432,7 +432,7 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(receipt)["status"], "failed")
 
     async def test_cancellation_keeps_claim_to_avoid_duplicate_after_restart(self):
-        publisher = AsyncMock()
+        publisher = AsyncMock(is_holiday=lambda day: False)
         publisher.request.side_effect = asyncio.CancelledError
         with tempfile.TemporaryDirectory() as temp:
             inbox = Path(temp)
@@ -457,9 +457,9 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
         publisher = self.make_publisher(inspect=AsyncMock(side_effect=inspect))
         joined = asyncio.Event()
 
-        async def join_publication():
+        async def join_publication(*, manual):
             joined.set()
-            return await publisher.request()
+            return await publisher.request(manual=manual)
 
         with tempfile.TemporaryDirectory() as temp:
             inbox = Path(temp)
@@ -467,7 +467,10 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
             await started.wait()
             daily = asyncio.create_task(
                 process_daily_once(
-                    CONFIG, SimpleNamespace(request=join_publication), state_dir=inbox, now=MORNING
+                    CONFIG,
+                    SimpleNamespace(request=join_publication, is_holiday=publisher.is_holiday),
+                    state_dir=inbox,
+                    now=MORNING,
                 )
             )
             await joined.wait()
@@ -479,10 +482,51 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 ["sendMessage", "pinChatMessage"],
             )
 
+    async def test_holiday_during_schedule_fetch_releases_claim_and_allows_manual_request(self):
+        holidays = set()
+
+        async def inspect(day):
+            holidays.add(day)
+            return SCHEDULE
+
+        publisher = self.make_publisher(inspect=AsyncMock(side_effect=inspect))
+        publisher.is_holiday = holidays.__contains__
+        inbox = self.directory / "inbox"
+        for _ in range(2):
+            self.assertFalse(
+                await process_daily_once(CONFIG, publisher, state_dir=inbox, now=MORNING)
+            )
+        self.inspect.assert_awaited_once()
+        self.telegram.call.assert_not_awaited()
+        self.assertFalse(list(inbox.iterdir()))
+        await publisher.request()
+        self.assertEqual(self.telegram.call.await_args_list[0].args[0], "sendMessage")
+
+    async def test_manual_request_joining_automatic_schedule_keeps_publication_on_holiday(self):
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def inspect(day):
+            started.set()
+            await finish.wait()
+            return SCHEDULE
+
+        publisher = self.make_publisher(inspect=AsyncMock(side_effect=inspect))
+        task = asyncio.create_task(publisher.request(manual=False))
+        await started.wait()
+        publisher.is_holiday = lambda day: True
+        finish.set()
+        self.assertEqual(await publisher.request(), await task)
+        self.inspect.assert_awaited_once()
+        self.assertEqual(
+            [c.args[0] for c in self.telegram.call.await_args_list],
+            ["sendMessage", "pinChatMessage"],
+        )
+
     async def test_python_loop_starts_at_nine_without_external_requests(self):
         moment = MORNING - timedelta(seconds=7)
         waits = []
-        publisher = AsyncMock()
+        publisher = AsyncMock(is_holiday=lambda day: False)
 
         async def advance(seconds):
             nonlocal moment
@@ -504,7 +548,7 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_python_loop_schedules_again_at_nine_on_the_next_day(self):
         moment = MORNING.replace(day=3)
         waits = []
-        publisher = AsyncMock()
+        publisher = AsyncMock(is_holiday=lambda day: False)
 
         async def advance(seconds):
             nonlocal moment
@@ -624,7 +668,7 @@ class ScheduleDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_scheduler_storage_failure_notifies_in_private_once_a_day(self):
         from unittest.mock import patch
 
-        publisher = AsyncMock()
+        publisher = AsyncMock(is_holiday=lambda day: False)
         waits = []
 
         async def advance(seconds):

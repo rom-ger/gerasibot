@@ -51,8 +51,8 @@ class Chore:
     photo_required: bool = False
 
 
-def checklist(day: date, assignment: str = "") -> list[tuple[str, list[Chore]]]:
-    weekday = day.weekday()
+def checklist(day: date, assignment: str = "", *, holiday=False) -> list[tuple[str, list[Chore]]]:
+    weekday = 6 if holiday else day.weekday()
     schoolday = weekday < 5
     care = "Умыться, почистить зубы и причесаться, нанести эмолент"
     sections = [
@@ -101,18 +101,18 @@ def checklist(day: date, assignment: str = "") -> list[tuple[str, list[Chore]]]:
     return sections
 
 
-def expired_chores(day: date, now: datetime) -> dict[str, time]:
+def expired_chores(day: date, now: datetime, *, holiday=False) -> dict[str, time]:
     return {
         chore.key: deadline
-        for title, chores in checklist(day)
+        for title, chores in checklist(day, holiday=holiday)
         if (deadline := DEADLINES.get(title)) is not None
         if (day, deadline) <= (now.date(), now.time())
         for chore in chores
     }
 
 
-def photo_targets(day: date) -> dict[str, tuple[str, ...]]:
+def photo_targets(day: date, *, holiday=False) -> dict[str, tuple[str, ...]]:
     targets = {"verse": ("verse",), "care": ("care",), "stretch": ("stretch",)}
-    if day.weekday() < 5:
+    if not holiday and day.weekday() < 5:
         targets.update({"room": ("room",), "table": ("table1", "table2")})
     return targets

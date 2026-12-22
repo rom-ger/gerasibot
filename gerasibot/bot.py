@@ -9,6 +9,7 @@ from .chores import Chores
 from .config import SCHEDULE_BUTTON_TEXT, Config, UserError, load_environment
 from .cookie_bridge import BRIDGE_DIR, CookieRefresh, cookie_bridge
 from .foxford_api import FoxfordAPI, RefreshLimit
+from .holiday_menu import HOLIDAYS_BUTTON, HolidayMenu
 from .lesson_reminders import run_lesson_reminder_scheduler
 from .photo_requests import PhotoRequests
 from .progress_delivery import ProgressPublisher
@@ -45,6 +46,7 @@ class BotHandler:
         self.progress = progress
         self.photos = photos
         self.chores = chores
+        self.holidays = HolidayMenu(telegram, chores) if chores is not None else None
         self.deliveries: dict[tuple[str, int], asyncio.Task] = {}
 
     async def handle(self, update: dict) -> None:
@@ -93,12 +95,16 @@ class BotHandler:
             or chat.get("id") == self.config.family_chat_id
             or chat.get("id") != sender.get("id")
             or type(sender.get("id")) is not int
+            or sender.get("is_bot")
             or sender["id"] not in self.config.admin_ids
         ):
             return
         if callback:
             chat_id = chat.get("id")
             action = callback.get("data")
+            if self.holidays and isinstance(action, str) and action.startswith("holiday:"):
+                await self.holidays.callback(chat_id, callback)
+                return
             if action == CHORES_BUTTON["callback_data"] and self.chores is not None:
                 self.chores.request_list(callback["id"])
                 await self.telegram.call(
@@ -133,14 +139,17 @@ class BotHandler:
                 self.deliveries[key] = asyncio.create_task(self._deliver(chat_id, action))
             return
         if message.get("text"):
+            if self.holidays and await self.holidays.message(sender["id"], message):
+                return
             rows = FOXFORD_ROWS.copy()
             if self.chores is not None:
                 rows.append([CHORES_BUTTON])
+                rows.append([HOLIDAYS_BUTTON])
             await self.telegram.call(
                 "sendMessage",
                 {
                     "chat_id": message["chat"]["id"],
-                    "text": "Выберите, что отправить в семейный чат. Для ручных отчётов учитываются уроки, с начала которых прошло 45 минут.",
+                    "text": "Выберите действие. Для ручных отчётов учитываются уроки, с начала которых прошло 45 минут.",
                     "reply_markup": {"inline_keyboard": rows},
                 },
             )
@@ -254,9 +263,6 @@ async def run_bot(config: Config, refresh: CookieRefresh | None = None) -> None:
             )
         browser_lock = asyncio.Lock()
 
-        publisher = SchedulePublisher(
-            telegram, config, foxford.schedule, browser_lock, bot_id=me["id"], cache_source="api"
-        )
         photos = PhotoRequests(telegram, config)
         await photos.start()
         chores = None
@@ -274,6 +280,15 @@ async def run_bot(config: Config, refresh: CookieRefresh | None = None) -> None:
                         "боту права администратора семейного чата или отключите Privacy Mode."
                     )
             chores = Chores(telegram, config, bot_id=me["id"])
+        publisher = SchedulePublisher(
+            telegram,
+            config,
+            foxford.schedule,
+            browser_lock,
+            bot_id=me["id"],
+            cache_source="api",
+            is_holiday=chores.is_holiday if chores is not None else None,
+        )
         progress = ProgressPublisher(
             telegram,
             config,
@@ -302,7 +317,7 @@ async def run_bot(config: Config, refresh: CookieRefresh | None = None) -> None:
             "Проверка фото в личных сообщениях: подпись «проверь»; ожидание уточнения — 30 минут."
         )
         logger.info(
-            "Будни, %s: уроки с 08:00; расписание 09:00; напоминания за минуту до урока; "
+            "Будни вне каникул, %s: уроки с 08:00; расписание 09:00; напоминания за минуту до урока; "
             "задания через 60 минут после начала последнего урока; домашка 17:30.",
             config.timezone,
         )

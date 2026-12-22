@@ -127,14 +127,19 @@ class AccountRequests:
         self._now = now
         self._active: asyncio.Task | None = None
         self._last_started = float("-inf")
+        self.manual_requested = False
 
-    async def request(self) -> dict:
+    async def request(self, *, manual: bool = True) -> dict:
         if self._active is None or self._active.done():
             if self._now() - self._last_started < self._cooldown:
                 raise UserError("COOLDOWN", "Подождите несколько секунд перед следующей проверкой.")
             self._last_started = self._now()
+            self.manual_requested = manual
             self._active = asyncio.create_task(self._inspect())
             self._active.add_done_callback(self._consume_exception)
+        elif manual:
+            # A parent can join an automatic request while it is reading Foxford.
+            self.manual_requested = True
         # A cancelled Telegram delivery must not cancel the job shared by other users.
         return await asyncio.shield(self._active)
 

@@ -83,6 +83,10 @@ def _chore_label(chore, retries):
     return label
 
 
+def _task_keys(sections):
+    return {chore.key for _, chores in sections for chore in chores}
+
+
 def _list_haiku(text, period, marks, total, expired, pending):
     complete = len(marks) == total
     if complete or expired.keys() - marks - pending:
@@ -147,8 +151,22 @@ class Chores:
         self.state.request_list(self.now().date().isoformat(), callback_id)
         self.changed.set()
 
+    def is_holiday(self, day):
+        return self.state.is_holiday(day.isoformat(), self.now().date().isoformat())
+
+    def _checklist(self, day, assignment=""):
+        return checklist(day, assignment, holiday=self.is_holiday(day))
+
+    def _expired_chores(self, day, now):
+        return expired_chores(day, now, holiday=self.is_holiday(day))
+
+    def _photo_targets(self, day):
+        return photo_targets(day, holiday=self.is_holiday(day))
+
     def mark_interactives(self, day: date):
-        if "interactive" in expired_chores(day, self.now()):
+        if "interactive" not in _task_keys(self._checklist(day)):
+            return
+        if "interactive" in self._expired_chores(day, self.now()):
             return
         if self.state.mark(day.isoformat(), "interactive"):
             self.changed.set()
@@ -236,16 +254,22 @@ class Chores:
         if record["kind"] == "photo":
             retry = self.state.retry_for_photo(record["period"])
             if retry and retry["day"] >= (day - DAY).isoformat():
-                return retry["day"], retry["item"]
+                target_day = date.fromisoformat(retry["day"])
+                if not self.is_holiday(target_day) or (
+                    target_day == day and retry["item"] in self._photo_targets(day)
+                ):
+                    return retry["day"], retry["item"]
             return None
         if record["kind"] not in {"task", "task-photo"}:
             return None
         period, item, *prompt = record["period"].split(":")
         if prompt and prompt[0] != str(user):
             return None
-        if period == day.isoformat() and item in photo_targets(day):
+        if period == day.isoformat() and item in self._photo_targets(day):
             return period, item
-        if item in self.state.photo_retries(period, sent_at):
+        if item in self.state.photo_retries(period, sent_at) and not self.is_holiday(
+            date.fromisoformat(period)
+        ):
             return period, item
         return None
 
@@ -293,7 +317,12 @@ class Chores:
         if kind not in {"mark", "done"} or (day != today and item not in retries):
             return "Открой список на сегодня."
         title, chore = next(
-            ((title, c) for title, section in checklist(day) for c in section if c.key == item),
+            (
+                (title, c)
+                for title, section in self._checklist(day)
+                for c in section
+                if c.key == item
+            ),
             (None, None),
         )
         if chore is None:
@@ -348,7 +377,7 @@ class Chores:
         if re.fullmatch(r"поведение\s*[−–-]", text, re.IGNORECASE):
             self.state.remove_bonus(week.isoformat())
         elif match := re.fullmatch(r"дело мамы\s*:\s*(.{1,180})", text, re.IGNORECASE):
-            if day != today or day.weekday() not in (0, 2, 3):
+            if day != today or "mother" not in _task_keys(self._checklist(day)):
                 return False
             self.state.assign(day.isoformat(), match[1].strip(), event)
         else:
@@ -393,7 +422,7 @@ class Chores:
                 await self._refresh_reminders(checklist_day)
         for key in self.state.pending_list_summaries(period, now.timestamp()):
             state = self.state.day(period)
-            sections = checklist(day, state["assignment"] if state else "")
+            sections = self._checklist(day, state["assignment"] if state else "")
             text, _ = self._format_list(day, sections, self.state.marks(period))
             await self._publish(
                 "list-summary", key, text, reply_to=self._list_message(period), once=True
@@ -413,10 +442,12 @@ class Chores:
     def _grade_finished_days(self, today):
         for record in self.state.ungraded_checklists(today.isoformat()):
             period = record["period"]
-            if self.state.photo_retries(period, self.now().timestamp()):
-                continue
             day = date.fromisoformat(period)
             tasks = self._legacy_task_keys(record, period) or self.state.published_tasks(period)
+            if self.is_holiday(day):
+                tasks &= _task_keys(self._checklist(day))
+            elif self.state.photo_retries(period, self.now().timestamp()):
+                continue
             if not tasks:
                 continue
             if tasks <= self.state.marks(period):
@@ -449,7 +480,7 @@ class Chores:
         day = date.fromisoformat(photo["day"])
         sent_at = photo["sent_at"]
         if sent_at is None:
-            return expired_chores(day, self.now())
+            return self._expired_chores(day, self.now())
         expired, _ = self._photo_deadlines(day, datetime.fromtimestamp(sent_at, self.zone))
         return expired
 
@@ -459,14 +490,16 @@ class Chores:
         now = self.now()
         retry = None
         # A replacement sent during the extra ten minutes cannot extend them again.
-        if item in expired_chores(day, now) and photo["sent_at"] is not None:
+        if item in self._expired_chores(day, now) and photo["sent_at"] is not None:
             sent = datetime.fromtimestamp(photo["sent_at"], self.zone)
-            if item not in expired_chores(day, sent) and item not in self.state.marks(photo["day"]):
+            if item not in self._expired_chores(day, sent) and item not in self.state.marks(
+                photo["day"]
+            ):
                 retry = int(now.timestamp()), int((now + PHOTO_RETRY).timestamp())
         self.state.save_photo_result(photo, digest, reason, "rejected", item, retry=retry)
 
     def _pending_items(self, day, marks):
-        targets = photo_targets(day)
+        targets = self._photo_targets(day)
         pending = set()
         for photo in self.state.pending_photos(day.isoformat()):
             item = photo["item"]
@@ -478,8 +511,11 @@ class Chores:
                     break
         return pending
 
-    def _reject_expired_photo(self, photo):
+    def _reject_unavailable_photo(self, photo):
         item = photo["item"]
+        if item and item not in self._photo_targets(date.fromisoformat(photo["day"])):
+            self.state.save_photo_result(photo, None, "not_today", "rejected", item)
+            return True
         if not item or item not in self._expired_for_photo(photo):
             return False
         self.state.save_photo_result(photo, None, "expired", "rejected", item)
@@ -487,7 +523,7 @@ class Chores:
 
     async def _announce_photos(self, now):
         for photo in self.state.photos_to_start(now):
-            if self._reject_expired_photo(photo):
+            if self._reject_unavailable_photo(photo):
                 continue
             sender = self.family_mentions.get(photo["sender_id"], self.child)
             await self._publish(
@@ -504,6 +540,8 @@ class Chores:
         return record["message_id"] if record else None
 
     def _photo_deadlines(self, day, now):
+        if self.is_holiday(day):
+            return {}, {}
         retries = self.state.photo_retries(day.isoformat(), now.timestamp())
         expired = expired_chores(day, now)
         for item in retries:
@@ -518,7 +556,7 @@ class Chores:
         marks = self.state.marks(period)
         pending = self._pending_items(day, marks)
         expired, retries = self._photo_deadlines(day, self.now())
-        sections = checklist(day, state["assignment"] if state else "")
+        sections = self._checklist(day, state["assignment"] if state else "")
         return [
             (
                 title,
@@ -587,6 +625,9 @@ class Chores:
         ]
         if not chores and not sent:
             return
+        if deadline and self.is_holiday(day):
+            await self._publish(kind, key, "Каникулы · сегодня только утренние дела без срока.")
+            return
         buttons = []
         if not chores:
             text = f"✅ {title or 'Дела без срока'} — всё отмечено."
@@ -612,20 +653,37 @@ class Chores:
     async def _publish_list(self, day):
         period = day.isoformat()
         state = self.state.day(period)
-        marks = self.state.marks(period)
-        sections = checklist(day, state["assignment"] if state else "")
+        now = self.now()
+        historical = day != now.date()
+        holiday = self.is_holiday(day)
+        if holiday and not historical and (not state or state["rendered"] < 0):
+            self.state.remember_holiday(period)
+        assignment = state["assignment"] if state else ""
+        sections = checklist(day, assignment, holiday=holiday)
+        keys = _task_keys(sections)
+        marks = self.state.marks(period) & keys
         if self._legacy_task_keys(self.state.publication("list", period), period):
             await self._publish_legacy_list(day, sections, marks, state["revision"] if state else 0)
             return
-        total = sum(len(chores) for _, chores in sections)
+        total = len(keys)
         header = f"{self.child}, твои дела на {day:%d.%m}\nОтмечено {len(marks)} из {total}."
-        now = self.now()
-        historical = day != now.date()
+        if holiday:
+            header += "\nКаникулы · только утренние дела без срока."
         expired, retries = self._photo_deadlines(day, now)
         pending = self._pending_items(day, marks)
         header = _list_haiku(header, period, marks, total, expired, pending)
         delivered = await self._publish("list", period, header)
-        published = self.state.published_tasks(period) if historical else set()
+        published = self.state.published_tasks(period) if historical or holiday else set()
+        if holiday and published - keys:
+            labels = {
+                c.key: escape(c.label) for _, tasks in checklist(day, assignment) for c in tasks
+            }
+            for key in sorted(published - keys):
+                label = labels.get(key, "Дело")
+                sent = await self._publish(
+                    "task", f"{period}:{key}", f"Каникулы · {day:%d.%m}\n<s>{label}</s> · отменено"
+                )
+                delivered = delivered and sent
         for title, chores in sections:
             for chore in chores:
                 if historical and chore.key not in published:
@@ -652,6 +710,7 @@ class Chores:
 
     def _format_list(self, day, sections, marks):
         period = day.isoformat()
+        marks = marks & _task_keys(sections)
         expired, retries = self._photo_deadlines(day, self.now())
         pending = self._pending_items(day, marks)
         lines = [f"{self.child}, твои дела на {day:%d.%m}"]
@@ -826,7 +885,7 @@ class Chores:
         return await review_images(self.config, directory, [image], PHOTO_SCHEMA, prompt)
 
     async def _review_photo(self, photo):
-        if self._reject_expired_photo(photo):
+        if self._reject_unavailable_photo(photo):
             return
         selected = photo["item"]
         day = date.fromisoformat(photo["day"])
@@ -843,8 +902,11 @@ class Chores:
             value not in PHOTO_RESULTS for value in result.values()
         ):
             raise ValueError("Invalid photo assessment")
-        targets = photo_targets(day)
+        targets = self._photo_targets(day)
         matches = [item for item in targets if result[item] == "meets"]
+        if selected and selected not in targets:
+            self.state.save_photo_result(photo, digest, "not_today", "rejected", selected)
+            return
         if selected or len(matches) == 1:
             item = selected or matches[0]
             if item in self._expired_for_photo(photo):
@@ -867,7 +929,7 @@ class Chores:
         if not photo or photo["status"] != "waiting":
             return "Эта проверка уже закрыта."
         day = date.fromisoformat(photo["day"])
-        targets = photo_targets(day)
+        targets = self._photo_targets(day)
         now = self.now()
         if day < now.date() - DAY or item not in targets:
             return "Эта проверка уже закрыта."
@@ -925,7 +987,7 @@ class Chores:
             text = "какое дело на этом фото?"
             buttons = [
                 [_button(PHOTO_LABELS[item], f"photo:{period}:{item}")]
-                for item in photo_targets(day)
+                for item in self._photo_targets(day)
                 if item not in expired
             ]
         elif result == "expired":
@@ -944,7 +1006,11 @@ class Chores:
             text = f"дело «{PHOTO_LABELS[photo['item']].lower()}» уже отмечено."
         else:
             text = f"дело отмечено — {PHOTO_LABELS[photo['item']].lower()}."
-        if result in ("criteria", "failed") and (retry := self.state.retry_for_photo(photo["id"])):
+        if (
+            result in ("criteria", "failed")
+            and (retry := self.state.retry_for_photo(photo["id"]))
+            and not self.is_holiday(date.fromisoformat(photo["day"]))
+        ):
             until = datetime.fromtimestamp(retry["ends_at"], self.zone)
             if result == "failed":
                 text = "не удалось проверить фото."

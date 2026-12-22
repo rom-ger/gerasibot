@@ -41,6 +41,8 @@ class ProgressPublisher:
             raise UserError("PROGRESS_REQUEST", "Неизвестный вид отчёта.")
         moment = self.clock().astimezone(ZoneInfo(self.config.timezone))
         require_weekday(moment)
+        if not manual and self.schedules.is_holiday(moment.date()):
+            return {"deferred": True}
         schedule = await self.schedules.get_schedule()
         moment = self.clock().astimezone(ZoneInfo(self.config.timezone))
         if kind == "classwork" and not manual:
@@ -64,9 +66,11 @@ class ProgressPublisher:
         }
         if key not in self.jobs:
             self.jobs[key] = AccountRequests(
-                lambda: self._publish(day, kind, targets), self.config.cooldown
+                lambda: self._publish(key, targets), self.config.cooldown
             )
-        delivery = await self.jobs[key].request()
+        delivery = await self.jobs[key].request(manual=manual)
+        if delivery.get("deferred"):
+            return delivery
         if not manual and delivery["homework_complete"] and self.on_homework_complete is not None:
             try:
                 self.on_homework_complete(day)
@@ -74,8 +78,12 @@ class ProgressPublisher:
                 logger.error("Отчёт отправлен, но не удалось сохранить отметку за интерактивы.")
         return delivery["sent"]
 
-    async def _publish(self, day, kind: str, targets: list[dict]):
+    async def _publish(self, key, targets: list[dict]):
+        kind, day, _ = key
+        job = self.jobs[key]
         async with self.browser_lock:
+            if not job.manual_requested and self.schedules.is_holiday(day):
+                return {"deferred": True}
             if self.clock().astimezone(ZoneInfo(self.config.timezone)).date() != day:
                 raise UserError("PROGRESS_STALE", "Сменилась дата отчёта. Повторите запрос.")
             value = await self.inspect(self.config, day, kind, targets)
@@ -86,6 +94,11 @@ class ProgressPublisher:
             raise UserError("PROGRESS_RESULT", "Отчёт не содержит результатов выбранных уроков.")
         sent = None
         for text in messages:
+            if not job.manual_requested and self.schedules.is_holiday(day):
+                if sent is None:
+                    return {"deferred": True}
+                # Never resend the first part after a change to the calendar.
+                return {"sent": sent, "homework_complete": False}
             sent = await self.telegram.call(
                 "sendMessage", {"chat_id": self.config.family_chat_id, "text": text}
             )

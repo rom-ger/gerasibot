@@ -27,6 +27,7 @@ class LessonReminderTests(unittest.IsolatedAsyncioTestCase):
         self.directory = Path(self.temp.name)
         self.moment = DUE
         self.schedules = SimpleNamespace(
+            is_holiday=lambda day: False,
             store=Mock(load=Mock(return_value=SCHEDULE)),
             get_schedule=AsyncMock(return_value=SCHEDULE),
             telegram=SimpleNamespace(call=AsyncMock(return_value={"message_id": 10})),
@@ -40,6 +41,35 @@ class LessonReminderTests(unittest.IsolatedAsyncioTestCase):
 
     def receipt_statuses(self):
         return [json.loads(path.read_text())["status"] for path in self.directory.iterdir()]
+
+    async def test_holiday_skips_preload_and_cached_lessons_until_cancelled(self):
+        holidays = {DUE.date()}
+        self.schedules.is_holiday = holidays.__contains__
+        self.moment = DUE.replace(hour=7, minute=55)
+        self.schedules.store.load.return_value = None
+        await self.process()
+        self.moment = DUE.astimezone(ZoneInfo("UTC"))
+        self.schedules.store.load.return_value = SCHEDULE
+        await self.process()
+        self.schedules.store.load.assert_not_called()
+        self.schedules.get_schedule.assert_not_awaited()
+        self.schedules.telegram.call.assert_not_awaited()
+        self.assertEqual(self.receipt_statuses(), [])
+        holidays.clear()
+        await self.process()
+        self.assertEqual(self.receipt_statuses(), ["sent"])
+
+    async def test_holiday_added_during_preload_suppresses_reminder(self):
+        self.schedules.store.load.return_value = None
+
+        async def fetch():
+            self.schedules.is_holiday = lambda day: True
+            return SCHEDULE
+
+        self.schedules.get_schedule.side_effect = fetch
+        await self.process()
+        self.schedules.telegram.call.assert_not_awaited()
+        self.assertEqual(self.receipt_statuses(), [])
 
     async def test_notifies_only_at_due_time_and_does_not_repeat_after_restart(self):
         self.moment = DUE - timedelta(seconds=1)

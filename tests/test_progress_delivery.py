@@ -16,6 +16,7 @@ from test_schedule_delivery import callback
 from gerasibot.bot import BotHandler
 from gerasibot.chores import Chores
 from gerasibot.config import UserError
+from gerasibot.holidays import parse_holiday
 from gerasibot.progress_delivery import ProgressPublisher
 from gerasibot.schedule_delivery import SchedulePublisher, process_progress_once
 
@@ -28,6 +29,7 @@ class ProgressDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.telegram.call.return_value = {"message_id": 10}
         self.clock = lambda: moment
         self.schedules = SimpleNamespace(
+            is_holiday=lambda day: False,
             get_schedule=AsyncMock(return_value=schedule),
             clock=self.clock,
             store=Mock(load=Mock(return_value=schedule)),
@@ -294,6 +296,59 @@ class ProgressDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await service.request("classwork", manual=False), {"deferred": True})
         self.inspect.assert_not_awaited()
         self.telegram.call.assert_not_awaited()
+
+    async def test_holiday_blocks_both_automatic_reports_but_allows_manual_requests(self):
+        moment = NOON.replace(hour=18)
+        service = self.make_progress(moment=moment)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        chores = Chores(
+            self.telegram,
+            replace(CONFIG, chores_child_id=321),
+            bot_id=101,
+            directory=root / "chores",
+            clock=self.clock,
+        )
+        self.addCleanup(chores.close)
+        chores.state.change_holidays(
+            moment.date().isoformat(), [parse_holiday("1–4 декабря", moment.date())]
+        )
+        self.schedules.is_holiday = chores.is_holiday
+        await process_progress_once(
+            CONFIG, self.schedules, service, state_dir=root / "reports", now=moment
+        )
+        self.assertFalse(await asyncio.to_thread((root / "reports").exists))
+        self.schedules.store.load.assert_not_called()
+        self.schedules.get_schedule.assert_not_awaited()
+        self.telegram.call.assert_not_awaited()
+        for kind in ("classwork", "homework"):
+            self.inspect.return_value = progress_value(kind)
+            await service.request(kind)
+        self.assertEqual(self.telegram.call.await_count, 2)
+
+    async def test_holiday_during_classwork_suppresses_both_reports_until_cancelled(self):
+        moment = NOON.replace(hour=18)
+        service = self.make_progress(moment=moment)
+        holidays = set()
+        self.schedules.is_holiday = holidays.__contains__
+
+        async def inspect(config, day, kind, targets):
+            holidays.add(day)
+            return progress_value(kind)
+
+        self.inspect.side_effect = inspect
+        with tempfile.TemporaryDirectory() as temp:
+            await process_progress_once(
+                CONFIG, self.schedules, service, state_dir=Path(temp), now=moment
+            )
+            self.inspect.assert_awaited_once()
+            self.telegram.call.assert_not_awaited()
+            self.assertFalse(await asyncio.to_thread(lambda: list(Path(temp).iterdir())))
+            holidays.clear()
+            self.inspect.side_effect = lambda config, day, kind, targets: progress_value(kind)
+            await process_progress_once(
+                CONFIG, self.schedules, service, state_dir=Path(temp), now=moment
+            )
+            self.assertEqual(self.telegram.call.await_count, 2)
 
     async def test_weekend_scheduler_does_not_read_timetable_or_reports(self):
         service = self.make_progress(moment=NOON.replace(day=5))

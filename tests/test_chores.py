@@ -27,6 +27,7 @@ CONFIG = Config.from_env(
     }
 )
 ITEMS = ("verse", "care", "stretch", "room", "table")
+MORNING = {"read", "verse", "pray", "care", "stretch"}
 
 
 def result(*matches, unclear=()):
@@ -126,6 +127,189 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
 
     def publication(self, kind, day):
         return self.service.state.publication(kind, day)["message_id"]
+
+    async def private(self, *, text=None, action=None, user=PARENT, reply=None, chat=None):
+        handler = BotHandler(self.telegram, CONFIG, AsyncMock(), chores=self.service)
+        sender = {"id": user}
+        message = {"chat": chat or {"id": user, "type": "private"}, "from": sender}
+        if action:
+            update = {
+                "callback_query": {"from": sender, "message": message, "data": action, "id": "test"}
+            }
+        else:
+            message["text"] = text
+            if reply:
+                message["reply_to_message"] = {"message_id": reply}
+            update = {"message": message}
+        await handler.handle(update)
+
+    def button(self, label):
+        rows = self.sent[self.sequence]["reply_markup"]["inline_keyboard"]
+        return next(b["callback_data"] for row in rows for b in row if b["text"] == label)
+
+    async def test_holiday_menu_is_private_and_shared_by_parents(self):
+        await self.private(action="holiday:add", user=CHILD)
+        await self.private(action="holiday:add", chat={"id": CHAT, "type": "supergroup"})
+        self.telegram.call.assert_not_awaited()
+        await self.private(text="/start")
+        await self.private(action=self.button("Каникулы"))
+        await self.private(action=self.button("Добавить"))
+        prompt = self.sequence
+        self.assertTrue(self.sent[prompt]["reply_markup"]["force_reply"])
+        self.restart()
+        await self.private(text="сегодня", user=MOTHER)
+        self.assertFalse(self.service.state.holidays())
+        await self.private(text="23.12.2026-10.01.2027, завтра", reply=prompt)
+        self.assertEqual(len(self.service.state.holidays()), 2)
+        self.restart()
+        await self.private(text="Каникулы", user=MOTHER)
+        await self.private(action=self.button("23.12.2026 – 10.01.2027"), user=MOTHER)
+        delete = self.button("Удалить")
+        await self.private(action=self.button("Изменить"), user=MOTHER)
+        await self.private(text="08.12", user=MOTHER)
+        self.assertIn("пересекаются", self.sent[self.sequence]["text"])
+        self.assertEqual(len(self.service.state.holidays()), 2)
+        await self.private(text="23 декабря", user=MOTHER)
+        await self.private(action=delete)
+        self.assertIn("уже изменили", self.sent[self.sequence]["text"])
+        await self.private(action=self.button("23.12.2026"))
+        await self.private(action=self.button("Удалить"))
+        self.assertEqual(len(self.service.state.holidays()), 2)
+        await self.private(action=self.button("Да, удалить"))
+        self.assertEqual([str(p) for p in self.service.state.holidays().values()], ["08.12.2026"])
+        self.assertFalse(any(msg["chat_id"] == CHAT for msg in self.sent.values()))
+
+    async def test_holiday_batch_is_atomic_and_can_be_cancelled(self):
+        await self.private(action="holiday:add")
+        for text in ("сегодня, 31.02", "8.12–12.12, 12.12–15.12"):
+            await self.private(text=text)
+            self.assertFalse(self.service.state.holidays())
+        await self.private(text="/cancel")
+        await self.private(text="сегодня")
+        self.assertFalse(self.service.state.holidays())
+        await self.private(action="holiday:add")
+        await self.private(text=", ".join(f"{n}.12" for n in range(8, 18)))
+        await self.private(action=self.button("Позже →"))
+        self.assertTrue(self.button("17.12.2026"))
+        await self.private(action=self.button("← Раньше"))
+        self.assertTrue(self.button("08.12.2026"))
+
+    async def test_holidays_follow_sunday_rules_through_both_boundaries(self):
+        await self.private(action="holiday:add")
+        await self.private(text="23.12.2026-10.01.2027")
+        self.restart()
+        for day in (
+            "2026-12-22",
+            "2026-12-23",
+            "2026-12-26",
+            "2027-01-08",
+            "2027-01-10",
+            "2027-01-11",
+        ):
+            with self.subTest(day=day):
+                self.set_time(day, "12:30")
+                await self.service.tick()
+                tasks = self.service.state.published_tasks(day)
+                if day in {"2026-12-22", "2027-01-11"}:
+                    self.assertIn("homework", tasks)
+                    self.assertIn("faucets", tasks)
+                    continue
+                self.assertEqual(tasks, MORNING)
+                self.assertIsNone(self.service.state.publication("deadline", f"{day}:1300"))
+                self.set_time(day, "18:30")
+                await self.service.tick()
+                self.assertIsNone(self.service.state.publication("deadline", f"{day}:1900"))
+                reminder = self.sent[self.publication("child", day)]
+                self.assertIn("Почитать Библию", reminder["text"])
+                self.assertNotIn("❌", reminder["text"])
+                self.assertFalse(await self.message(10, "Дело мамы: Вынести мусор"))
+                self.service.mark_interactives(self.moment.date())
+                self.assertFalse(self.service.state.marks(day))
+                await self.click(self.publication("task", f"{day}:pray"), f"mark:{day}:pray", day)
+                self.assertEqual(self.service.state.marks(day), {"pray"})
+
+    async def test_deleting_todays_holiday_adds_missing_cards_and_restores_deadlines(self):
+        await self.private(action="holiday:add")
+        await self.private(text="сегодня")
+        await self.service.tick()
+        header = self.publication("list", MONDAY)
+        read = self.publication("task", f"{MONDAY}:read")
+        await self.click(read, f"mark:{MONDAY}:read", "early")
+        self.assertEqual(self.service.state.published_tasks(MONDAY), MORNING)
+        await self.message(10, "Дело", photo="table")
+        await self.service.tick()
+        self.service.work.mkdir()
+        await self.service._review_photo(self.service.state.next_photo())
+        self.assertEqual(self.service.state.photo(10)["status"], "rejected")
+        self.set_time(MONDAY, "12:30")
+        await self.private(text="Каникулы")
+        await self.private(action=self.button("07.12.2026 · сейчас"))
+        await self.private(action=self.button("Удалить"))
+        await self.private(action=self.button("Да, удалить"))
+        self.restart()
+        await self.service.tick()
+        self.assertEqual(self.publication("list", MONDAY), header)
+        self.assertEqual(self.publication("task", f"{MONDAY}:read"), read)
+        self.assertIn("Отмечено 1 из 15", self.sent[header]["text"])
+        self.assertIn("✅ Почитать Библию", self.sent[read]["text"])
+        self.assertIn("homework", self.service.state.published_tasks(MONDAY))
+        notice = self.publication("deadline", f"{MONDAY}:1300")
+        self.assertIn("13:00", self.sent[notice]["text"])
+
+    async def test_holiday_toggle_updates_issued_cards_counts_photos_and_grade(self):
+        self.set_time(MONDAY, "12:30")
+        await self.service.tick()
+        header = self.publication("list", MONDAY)
+        homework = self.publication("task", f"{MONDAY}:homework")
+        room = self.publication("task", f"{MONDAY}:room")
+        notice = self.publication("deadline", f"{MONDAY}:1300")
+        await self.click(homework, f"mark:{MONDAY}:homework", "mark")
+        await self.message(11, "", photo="room", reply=room)
+        await self.private(action="holiday:add")
+        await self.private(text="сегодня")
+        self.service.request_list("snapshot")
+        self.set_time(MONDAY, "14:00")
+        await self.service.tick()
+        self.assertIn("Отмечено 0 из 5", self.sent[header]["text"])
+        summary = self.sent[self.publication("list-summary", f"{MONDAY}:snapshot")]["text"]
+        self.assertIn("Отмечено 0 из 5", summary)
+        self.assertNotIn("домашку", summary)
+        for message_id in (notice, homework, room):
+            self.assertEqual(self.sent[message_id]["reply_markup"]["inline_keyboard"], [])
+        self.assertEqual(self.service.state.photo(11)["status"], "rejected")
+        self.assertFalse(await self.message(12, "", photo="room2", reply=room))
+        await self.click(homework, f"mark:{MONDAY}:homework", "stale")
+        self.assertEqual(self.service.state.marks(MONDAY), {"homework"})
+        await self.private(action="holiday:list")
+        await self.private(action=self.button("07.12.2026 · сейчас"))
+        await self.private(action=self.button("Изменить"))
+        await self.private(text="завтра")
+        await self.service.tick()
+        self.assertIn("✅ Сделать школьную домашку", self.sent[homework]["text"])
+        self.assertIn("Отмечено 1 из 15", self.sent[header]["text"])
+        await self.private(action="holiday:add")
+        await self.private(text="сегодня")
+        await self.service.tick()
+        self.service.work.mkdir()
+        self.inspect.return_value = result("care")
+        await self.message(13, "", photo="care", reply=self.publication("task", f"{MONDAY}:care"))
+        await self.service.tick()
+        await self.service._review_photo(self.service.state.next_photo())
+        self.assertIn("care", self.service.state.marks(MONDAY))
+        for key in MORNING - {"care"}:
+            self.service.state.mark(MONDAY, key)
+        self.set_time(MONDAY, "20:05")
+        await self.service.tick()
+        self.assertIn("Все дела отмечены", self.sent[self.publication("parents", MONDAY)]["text"])
+        self.set_time("2026-12-08", "00:01")
+        self.restart()
+        # Removing a past entry cannot reintroduce cancelled tasks into a pending grade.
+        key = next(
+            k for k, period in self.service.state.holidays().items() if str(period) == "07.12.2026"
+        )
+        self.service.state.change_holidays("2026-12-08", [], replace_id=key)
+        await self.service.tick()
+        self.assertEqual(self.service.state.grades(MONDAY, MONDAY), {MONDAY: "+"})
 
     def assert_haiku(self, text, poems):
         body, separator, ending = text.rpartition("\n\n<i>")

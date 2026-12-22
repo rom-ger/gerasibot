@@ -42,7 +42,7 @@ async def process_lesson_reminders_once(
 ):
     clock = clock or (lambda: local_now(config))
     moment = clock().astimezone(ZoneInfo(config.timezone))
-    if moment.weekday() >= 5 or moment.time() < PRELOAD_TIME:
+    if moment.weekday() >= 5 or moment.time() < PRELOAD_TIME or schedules.is_holiday(moment.date()):
         return None
     schedule = await asyncio.to_thread(schedules.store.load, moment.date())
     if schedule is None:
@@ -50,6 +50,8 @@ async def process_lesson_reminders_once(
         if preload_paused is not None and preload_paused():
             return None
         schedule = await schedules.get_schedule()
+    if schedules.is_holiday(moment.date()):
+        return None
     for lesson, due, start in reminder_lessons(config, schedule):
         moment = clock().astimezone(ZoneInfo(config.timezone))
         # Never catch up a reminder once its lesson has started, including after sleep.
@@ -62,6 +64,9 @@ async def process_lesson_reminders_once(
         )
         if receipt is None:
             continue
+        if schedules.is_holiday(moment.date()):
+            await asyncio.to_thread(receipt.unlink)
+            return None
         if clock().astimezone(ZoneInfo(config.timezone)) >= start:
             await asyncio.to_thread(finish_daily, receipt, "skipped")
             continue
