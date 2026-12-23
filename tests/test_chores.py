@@ -28,6 +28,7 @@ CONFIG = Config.from_env(
 )
 ITEMS = ("verse", "care", "stretch", "room", "table")
 MORNING = {"read", "verse", "pray", "care", "stretch"}
+SATURDAY_TASKS = MORNING | {"faucets"}
 
 
 def result(*matches, unclear=()):
@@ -85,7 +86,16 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         path.write_bytes(file_id.encode())
 
     async def message(
-        self, message_id, text, *, user=PARENT, photo=None, reply=None, chat=CHAT, sent_at=None
+        self,
+        message_id,
+        text,
+        *,
+        user=PARENT,
+        photo=None,
+        reply=None,
+        chat=CHAT,
+        sent_at=None,
+        edit=None,
     ):
         message = {
             "message_id": message_id,
@@ -106,6 +116,9 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
             message["text"] = text
         if reply is not None:
             message["reply_to_message"] = {"message_id": reply}
+        if edit is not None:
+            message["edit_date"] = int(self.moment.timestamp())
+            return await self.service.handle({"update_id": edit, "edited_message": message})
         return await self.service.handle({"message": message})
 
     async def click(self, message_id, action, callback_id, user=CHILD, *, chat=CHAT, original=None):
@@ -128,7 +141,9 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
     def publication(self, kind, day):
         return self.service.state.publication(kind, day)["message_id"]
 
-    async def private(self, *, text=None, action=None, user=PARENT, reply=None, chat=None):
+    async def private(
+        self, *, text=None, action=None, user=PARENT, reply=None, chat=None, message_id=10
+    ):
         handler = BotHandler(self.telegram, CONFIG, AsyncMock(), chores=self.service)
         sender = {"id": user}
         message = {"chat": chat or {"id": user, "type": "private"}, "from": sender}
@@ -137,6 +152,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
                 "callback_query": {"from": sender, "message": message, "data": action, "id": "test"}
             }
         else:
+            message["message_id"] = message_id
             message["text"] = text
             if reply:
                 message["reply_to_message"] = {"message_id": reply}
@@ -146,6 +162,170 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
     def button(self, label):
         rows = self.sent[self.sequence]["reply_markup"]["inline_keyboard"]
         return next(b["callback_data"] for row in rows for b in row if b["text"] == label)
+
+    async def test_mother_prompt_once_and_early_reply_waits_for_morning_list(self):
+        self.set_time(MONDAY, "07:29")
+        await self.service.tick()
+        self.telegram.call.assert_not_awaited()
+        self.set_time(MONDAY, "07:30")
+        await self.service.tick()
+        prompt = self.publication("mother-question", MONDAY)
+        self.assertEqual(self.sent[prompt]["chat_id"], CHAT)
+        self.assertIn(f'<a href="tg://user?id={MOTHER}">мама</a>', self.sent[prompt]["text"])
+        self.assertEqual(
+            self.sent[prompt]["reply_markup"], {"force_reply": True, "selective": True}
+        )
+        self.restart()
+        await self.service.tick()
+        await self.message(10, "Полить цветы", user=MOTHER, reply=prompt)
+        await self.service.tick()
+        self.assertEqual(set(self.sent), {prompt})
+        self.restart()
+        self.set_time(MONDAY, "08:00")
+        await self.service.tick()
+        card = self.publication("task", f"{MONDAY}:mother")
+        self.assertIn("⬜ Полить цветы", self.sent[card]["text"])
+        self.assertNotIn("дело от мамы", self.sent[card]["text"])
+
+    async def test_mother_can_edit_latest_reply_or_replace_it_from_card(self):
+        self.set_time(MONDAY, "07:30")
+        await self.service.tick()
+        prompt = self.publication("mother-question", MONDAY)
+        self.set_time(MONDAY, "08:00")
+        await self.service.tick()
+        card = self.publication("task", f"{MONDAY}:mother")
+        self.assertIn("Сделать дело от мамы", self.sent[card]["text"])
+        self.restart()
+        self.telegram.call.reset_mock()
+        await self.message(10, "Помыть <стол> & стулья", user=MOTHER, reply=prompt)
+        self.assertTrue(self.service.changed.is_set())
+        await self.service.tick()
+        self.telegram.call.assert_awaited_once_with("editMessageText", self.sent[card])
+        self.assertIn("⬜ Помыть &lt;стол&gt; &amp; стулья", self.sent[card]["text"])
+        self.restart()
+        self.set_time(MONDAY, "15:00")
+        await self.message(10, "Помыть стол", user=MOTHER, edit=1001)
+        await self.service.tick()
+        self.assertIn("⬜ Помыть стол", self.sent[card]["text"])
+        await self.message(11, "Полить цветы", user=MOTHER, reply=card)
+        self.assertFalse(await self.message(10, "Старый ответ", user=MOTHER, edit=1002))
+        self.assertFalse(await self.message(11, "Чужая правка", user=PARENT, edit=1003))
+        await self.message(11, "Полить розы", user=MOTHER, edit=1004)
+        await self.message(11, "Полить цветы", user=MOTHER, reply=card)
+        await self.service.tick()
+        self.assertIn("⬜ Полить розы", self.sent[card]["text"])
+        original_time = self.moment
+        self.set_time("2026-12-08", "07:00")
+        self.assertFalse(
+            await self.message(
+                11, "Вчерашняя правка", user=MOTHER, edit=1005, sent_at=original_time
+            )
+        )
+
+    async def test_marked_assignment_rejects_all_changes_until_unmarked(self):
+        await self.service.tick()
+        prompt = self.publication("mother-question", MONDAY)
+        card = self.publication("task", f"{MONDAY}:mother")
+        await self.message(10, "Полить цветы", user=MOTHER, reply=prompt)
+        await self.click(card, f"mark:{MONDAY}:mother", "marked")
+        await self.message(10, "Правка", user=MOTHER, edit=1001)
+        await self.message(11, "Новый ответ", user=MOTHER, reply=prompt)
+        await self.message(12, "Другое дело", user=MOTHER, reply=card)
+        await self.message(13, "Дело мамы: Вынести мусор")
+        self.assertIn("уже отмечено", self.sent[self.sequence]["text"])
+        self.assertEqual(self.sent[self.sequence]["chat_id"], CHAT)
+        await self.service.tick()
+        self.assertIn("✅ Полить цветы", self.sent[card]["text"])
+        await self.click(card, f"mark:{MONDAY}:mother", "unmarked")
+        await self.message(14, "Помыть посуду", user=MOTHER, reply=prompt)
+        await self.service.tick()
+        self.assertIn("⬜ Помыть посуду", self.sent[card]["text"])
+
+    async def test_restart_after_morning_catches_up_missing_prompt_once(self):
+        await self.service._publish_list(self.moment.date())
+        card = self.publication("task", f"{MONDAY}:mother")
+        self.assertIsNone(self.service.state.publication("mother-question", MONDAY))
+        self.set_time(MONDAY, "11:30")
+        self.telegram.call.reset_mock()
+        self.restart()
+        await self.service.tick()
+        prompt = self.publication("mother-question", MONDAY)
+        self.assertEqual(self.sent[prompt]["chat_id"], CHAT)
+        self.restart()
+        await self.service.tick()
+        self.telegram.call.assert_awaited_once_with("sendMessage", self.sent[prompt])
+        await self.message(10, "Разобрать книги", user=MOTHER, reply=prompt)
+        await self.service.tick()
+        self.assertIn("Разобрать книги", self.sent[card]["text"])
+
+    async def test_restart_does_not_ask_for_already_completed_task(self):
+        await self.service._publish_list(self.moment.date())
+        self.service.state.mark(MONDAY, "mother")
+        self.restart()
+        await self.service.tick()
+        self.assertIsNone(self.service.state.publication("mother-question", MONDAY))
+
+    async def test_restart_retries_rejected_prompt_but_not_uncertain_send(self):
+        await self.service._publish_list(self.moment.date())
+        self.set_time(MONDAY, "11:00")
+        for error, status in (("TELEGRAM_403", "failed"), ("TELEGRAM_NETWORK", "uncertain")):
+            self.restart()
+            self.telegram.call.side_effect = UserError(error, "Ошибка доставки")
+            with self.assertLogs("gerasibot.chores", level="WARNING"):
+                await self.service.tick()
+            self.assertEqual(
+                self.service.state.publication("mother-question", MONDAY)["status"], status
+            )
+        self.restart()
+        self.telegram.call.reset_mock()
+        await self.service.tick()
+        self.telegram.call.assert_not_awaited()
+
+    async def test_mother_prompt_follows_checklist_and_skips_existing_assignment(self):
+        await self.private(action="holiday:add")
+        await self.private(text="14.12")
+        for day in range(7, 16):
+            period = f"2026-12-{day:02}"
+            self.set_time(period, "07:30")
+            await self.service.tick()
+            prompt = self.service.state.publication("mother-question", period)
+            self.assertEqual(prompt is not None, day in (7, 9, 10), period)
+        self.set_time("2026-12-16", "07:29")
+        await self.message(10, "Дело мамы: Вынести мусор")
+        self.set_time("2026-12-16", "07:30")
+        await self.service.tick()
+        self.assertIsNone(self.service.state.publication("mother-question", "2026-12-16"))
+
+    async def test_only_mothers_reply_to_todays_active_prompt_can_assign(self):
+        self.set_time(MONDAY, "07:30")
+        await self.service.tick()
+        prompt = self.publication("mother-question", MONDAY)
+        await self.private(text="Личный ответ", user=MOTHER, reply=prompt)
+        await self.message(10, "Чужой ответ", user=PARENT, reply=prompt)
+        await self.message(11, "Без ответа", user=MOTHER)
+        await self.message(12, "Другой вопрос", user=MOTHER, reply=prompt + 1)
+        await self.message(13, "/start", user=MOTHER, reply=prompt)
+        await self.message(14, "я" * 181, user=MOTHER, reply=prompt)
+        await self.private(action="holiday:add")
+        await self.private(text="сегодня")
+        await self.message(15, "На каникулах", user=MOTHER, reply=prompt)
+        self.assertFalse(self.service.state.day(MONDAY)["assignment"])
+        wednesday = "2026-12-09"
+        self.set_time(wednesday, "07:30")
+        await self.service.tick()
+        await self.message(16, "Поздний ответ", user=MOTHER, reply=prompt)
+        self.assertIsNone(self.service.state.day(wednesday))
+
+    async def test_old_private_prompt_cannot_block_family_question_or_capture_replies(self):
+        self.set_time(MONDAY, "07:30")
+        self.service.state.claim("mother-prompt", MONDAY, 0)
+        self.service.state.delivery("mother-prompt", MONDAY, "sent", message_id=self.sequence + 1)
+        self.restart()
+        await self.service.tick()
+        prompt = self.publication("mother-question", MONDAY)
+        self.assertEqual(self.service.state.by_message(prompt)["kind"], "mother-question")
+        await self.message(10, "Вынести мусор", user=MOTHER, reply=prompt)
+        self.assertEqual(self.service.state.day(MONDAY)["assignment"], "Вынести мусор")
 
     async def test_holiday_menu_is_private_and_shared_by_parents(self):
         await self.private(action="holiday:add", user=CHILD)
@@ -194,7 +374,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.private(action=self.button("← Раньше"))
         self.assertTrue(self.button("08.12.2026"))
 
-    async def test_holidays_follow_sunday_rules_through_both_boundaries(self):
+    async def test_holidays_follow_saturday_rules_except_on_sundays(self):
         await self.private(action="holiday:add")
         await self.private(text="23.12.2026-10.01.2027")
         self.restart()
@@ -202,6 +382,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
             "2026-12-22",
             "2026-12-23",
             "2026-12-26",
+            "2026-12-27",
             "2027-01-08",
             "2027-01-10",
             "2027-01-11",
@@ -214,13 +395,15 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("homework", tasks)
                     self.assertIn("faucets", tasks)
                     continue
-                self.assertEqual(tasks, MORNING)
+                sunday = day in {"2026-12-27", "2027-01-10"}
+                self.assertEqual(tasks, MORNING if sunday else SATURDAY_TASKS)
                 self.assertIsNone(self.service.state.publication("deadline", f"{day}:1300"))
                 self.set_time(day, "18:30")
                 await self.service.tick()
                 self.assertIsNone(self.service.state.publication("deadline", f"{day}:1900"))
                 reminder = self.sent[self.publication("child", day)]
                 self.assertIn("Почитать Библию", reminder["text"])
+                self.assertEqual("Протереть все краны" in reminder["text"], not sunday)
                 self.assertNotIn("❌", reminder["text"])
                 self.assertFalse(await self.message(10, "Дело мамы: Вынести мусор"))
                 self.service.mark_interactives(self.moment.date())
@@ -235,7 +418,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         header = self.publication("list", MONDAY)
         read = self.publication("task", f"{MONDAY}:read")
         await self.click(read, f"mark:{MONDAY}:read", "early")
-        self.assertEqual(self.service.state.published_tasks(MONDAY), MORNING)
+        self.assertEqual(self.service.state.published_tasks(MONDAY), SATURDAY_TASKS)
         await self.message(10, "Дело", photo="table")
         await self.service.tick()
         self.service.work.mkdir()
@@ -270,9 +453,10 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.service.request_list("snapshot")
         self.set_time(MONDAY, "14:00")
         await self.service.tick()
-        self.assertIn("Отмечено 0 из 5", self.sent[header]["text"])
+        self.assertIn("Отмечено 0 из 6", self.sent[header]["text"])
         summary = self.sent[self.publication("list-summary", f"{MONDAY}:snapshot")]["text"]
-        self.assertIn("Отмечено 0 из 5", summary)
+        self.assertIn("Отмечено 0 из 6", summary)
+        self.assertIn("Протереть все краны", summary)
         self.assertNotIn("домашку", summary)
         for message_id in (notice, homework, room):
             self.assertEqual(self.sent[message_id]["reply_markup"]["inline_keyboard"], [])
@@ -296,7 +480,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.service.tick()
         await self.service._review_photo(self.service.state.next_photo())
         self.assertIn("care", self.service.state.marks(MONDAY))
-        for key in MORNING - {"care"}:
+        for key in SATURDAY_TASKS - {"care"}:
             self.service.state.mark(MONDAY, key)
         self.set_time(MONDAY, "20:05")
         await self.service.tick()
@@ -388,7 +572,8 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         self.telegram.call.reset_mock()
         self.set_time(MONDAY, "08:00")
         await self.service.tick()
-        self.telegram.call.assert_not_awaited()
+        prompt = self.publication("mother-question", MONDAY)
+        self.telegram.call.assert_awaited_once_with("sendMessage", self.sent[prompt])
 
         tuesday = "2026-12-08"
         self.set_time(tuesday, "07:59")
@@ -449,7 +634,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.service.tick()
         self.set_time(MONDAY, "08:00")
         await self.service.tick()
-        (snapshot,) = set(self.sent) - cards
+        (snapshot,) = set(self.sent) - cards - {self.publication("mother-question", MONDAY)}
         self.assertIn("⬜ Помолиться", self.sent[snapshot]["text"])
         self.assertIn("⬜ Протереть все краны", self.sent[snapshot]["text"])
 
@@ -1095,7 +1280,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
         await self.click(message_id, f"mark:{MONDAY}:pray", "legacy-prayer")
         await self.service.tick()
         self.assertIn("✅ Помолиться", self.sent[message_id]["text"])
-        self.assertEqual(set(self.sent), {message_id})
+        self.assertEqual(set(self.sent), {message_id, self.publication("mother-question", MONDAY)})
 
     async def test_missed_deadline_counts_against_legacy_grade_after_restart(self):
         sections = [("Утром до уроков", [Chore("pray", "Помолиться", "Помолиться")])]
@@ -1371,6 +1556,7 @@ class ChoreTests(unittest.IsolatedAsyncioTestCase):
             if method == "getChat":
                 return {"id": CHAT, "type": "supergroup"}
             if method == "getUpdates":
+                self.assertIn("edited_message", params["allowed_updates"])
                 if delivered:
                     await marked.wait()
                     raise asyncio.CancelledError

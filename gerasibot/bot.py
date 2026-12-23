@@ -331,7 +331,7 @@ async def run_bot(config: Config, refresh: CookieRefresh | None = None) -> None:
                             "offset": offset,
                             "timeout": 30,
                             "limit": 50,
-                            "allowed_updates": ["message", "callback_query"],
+                            "allowed_updates": ["message", "edited_message", "callback_query"],
                         },
                     )
                     for update in updates:

@@ -10,7 +10,7 @@ from .holidays import Holiday
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS days (
-    day TEXT PRIMARY KEY, assignment TEXT NOT NULL DEFAULT '',
+    day TEXT PRIMARY KEY, assignment TEXT NOT NULL DEFAULT '', assignment_message_id INTEGER,
     revision INTEGER NOT NULL DEFAULT 0, rendered INTEGER NOT NULL DEFAULT -1
 );
 CREATE TABLE IF NOT EXISTS marks (
@@ -43,8 +43,10 @@ CREATE TABLE IF NOT EXISTS publications (
     message_id INTEGER, body TEXT, retry_at REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (kind, period)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS publications_message ON publications (message_id)
-    WHERE message_id IS NOT NULL;
+-- Old mother-prompt messages were private and can share IDs with family messages.
+CREATE UNIQUE INDEX IF NOT EXISTS family_publications_message ON publications (message_id)
+    WHERE message_id IS NOT NULL AND kind != 'mother-prompt';
+DROP INDEX IF EXISTS publications_message;
 CREATE TABLE IF NOT EXISTS checklist_pins (
     bot_id INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY (bot_id, message_id)
 );
@@ -66,9 +68,19 @@ class ChoreState:
                     self.db.execute("ALTER TABLE photos ADD COLUMN sender_id INTEGER")
                 if "sent_at" not in columns:
                     self.db.execute("ALTER TABLE photos ADD COLUMN sent_at INTEGER")
+                day_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(days)")}
+                if "assignment_message_id" not in day_columns:
+                    self.db.execute("ALTER TABLE days ADD COLUMN assignment_message_id INTEGER")
                 self.db.execute("INSERT OR IGNORE INTO days(day) VALUES (?)", (today,))
                 # A crash while sending leaves no way to know if Telegram created a message.
                 self.db.execute("UPDATE publications SET status='uncertain' WHERE status='sending'")
+                # Retry a rejected question on restart, never an uncertain delivery.
+                self.db.execute(
+                    """UPDATE publications SET status='retry', retry_at=0
+                       WHERE kind='mother-question' AND period=? AND status='failed'
+                       AND message_id IS NULL""",
+                    (today,),
+                )
         except BaseException:
             self.db.close()
             raise
@@ -172,11 +184,18 @@ class ChoreState:
                 self._changed(day)
         return bool(added)
 
-    def assign(self, day, assignment, event):
+    def assign(self, day, assignment, message_id, event):
         with self.db:
-            if self._record(event):
-                self._changed(day)
-                self.db.execute("UPDATE days SET assignment=? WHERE day=?", (assignment, day))
+            if not self._record(event):
+                return None
+            if "mother" in self.marks(day):
+                return False
+            self._changed(day)
+            self.db.execute(
+                "UPDATE days SET assignment=?, assignment_message_id=? WHERE day=?",
+                (assignment, message_id, day),
+            )
+            return True
 
     def request_list(self, day, callback_id):
         with self.db:
@@ -466,7 +485,7 @@ class ChoreState:
 
     def by_message(self, message_id):
         return self.db.execute(
-            "SELECT * FROM publications WHERE message_id=?",
+            "SELECT * FROM publications WHERE message_id=? AND kind != 'mother-prompt'",
             (message_id,),
         ).fetchone()
 

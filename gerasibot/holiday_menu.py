@@ -35,7 +35,7 @@ class HolidayMenu:
         if page is None:
             page = sum(period.end < today for _, period in entries) // PAGE_SIZE
         page = min(page, last_page)
-        title = "Каникулы · только утренние дела, как в воскресенье."
+        title = "Каникулы · дела как в субботу, по воскресеньям — только утренние."
         if entries:
             title += "\nВыберите дату, чтобы изменить или удалить запись."
         else:

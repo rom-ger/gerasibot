@@ -35,6 +35,7 @@ from .telegram import pin_message
 logger = logging.getLogger(__name__)
 DEADLINE_NOTICE = timedelta(minutes=30)
 PHOTO_RETRY = timedelta(minutes=10)
+ASK_MOTHER = time(7, 30)
 REMIND_CHILD = time(18)
 REMIND_PARENTS = time(20)
 WEEKLY_TOTAL = time(22)
@@ -42,6 +43,7 @@ DAILY_GRADE_REWARD = 40
 WEEK = timedelta(days=7)
 DAY = timedelta(days=1)
 GRADE_LINE = re.compile(r"(Пн|Вт|Ср|Чт|Пт|Сб|Вс)?\s*([+−–-])", re.IGNORECASE)
+ASSIGNMENT_PREFIX = re.compile(r"^дело мамы\s*:\s*", re.IGNORECASE)
 
 
 def _monday(day):
@@ -124,10 +126,12 @@ class Chores:
         self.chat_id = config.family_chat_id
         self.child_id = config.chores_child_id
         self.child = _mention(self.child_id, config.child_name)
-        parent_labels = {1: "родитель"} if len(config.admin_ids) == 1 else {1: "папа", 2: "мама"}
+        parents = sorted(config.admin_ids)
+        self.mother_id = parents[1] if len(parents) >= 2 else None
+        parent_labels = {1: "родитель"} if len(parents) == 1 else {1: "папа", 2: "мама"}
         parent_mentions = {
             user: _mention(user, parent_labels.get(number, f"родитель {number}"))
-            for number, user in enumerate(sorted(config.admin_ids), 1)
+            for number, user in enumerate(parents, 1)
         }
         self.parents = ", ".join(parent_mentions.values())
         self.family_mentions = {self.child_id: self.child, **parent_mentions}
@@ -188,7 +192,8 @@ class Chores:
 
     async def handle(self, update):
         callback = update.get("callback_query")
-        message = callback.get("message", {}) if callback else update.get("message", {})
+        edited = update.get("edited_message")
+        message = callback.get("message", {}) if callback else edited or update.get("message", {})
         if message.get("chat", {}).get("id") != self.chat_id:
             return False
         sender = (callback or message).get("from", {})
@@ -223,6 +228,14 @@ class Chores:
         day = datetime.fromtimestamp(sent_at, self.zone).date()
         if day < self.first_day or not self.now().date() - DAY <= day <= self.now().date():
             return False
+        if edited:
+            if user != self.mother_id or not isinstance(message.get("text"), str):
+                return False
+            state = self.state.day(day.isoformat())
+            if not state or state["assignment_message_id"] != message_id:
+                return False
+            edit_id = update.get("update_id", message.get("edit_date"))
+            return await self._set_assignment(day, message, f"edit:{message_id}:{edit_id}")
         if user in self.family_mentions and message.get("photo"):
             target = self._reply_photo_item(message, user, day, sent_at)
             caption = message.get("caption") or ""
@@ -243,7 +256,7 @@ class Chores:
                 self.changed.set()
                 return True
         if user in self.config.admin_ids and isinstance(message.get("text"), str):
-            return self._parent_text(user, message, day)
+            return await self._parent_text(user, message, day)
         return False
 
     def _reply_photo_item(self, message, user, day, sent_at):
@@ -361,10 +374,54 @@ class Chores:
             text = with_chore_haiku(text, event, positive="+" in grades.values())
         self.state.grade(grades, event, text=text, reply_to=reply_to)
 
-    def _parent_text(self, user, message, sent_day):
+    async def _ask_mother(self, day):
+        if self.mother_id is None or "mother" not in _task_keys(self._checklist(day)):
+            return
+        period = day.isoformat()
+        state = self.state.day(period)
+        if (state and state["assignment"]) or "mother" in self.state.marks(period):
+            return
+        await self._publish(
+            "mother-question",
+            period,
+            f"{self.family_mentions[self.mother_id]}, какое поручение на сегодня, {day:%d.%m}? "
+            "Ответь на это сообщение. Пока дело не отмечено, можно отредактировать "
+            "свой ответ или написать новое поручение в ответ на карточку дела.",
+            force_reply=True,
+            once=True,
+        )
+
+    async def _set_assignment(self, day, message, event):
+        if day != self.now().date() or "mother" not in _task_keys(self._checklist(day)):
+            return False
+        text = " ".join(message["text"].split())
+        if text.startswith("/"):
+            return False
+        text = ASSIGNMENT_PREFIX.sub("", text)
+        if not 1 <= len(text) <= 180:
+            notice = "Напиши поручение длиной от 1 до 180 символов."
+        else:
+            saved = self.state.assign(day.isoformat(), text, message["message_id"], event)
+            if saved is None:
+                return True
+            if saved:
+                self.changed.set()
+                return True
+            notice = "Дело уже отмечено. Изменить поручение нельзя."
+        await self._publish(
+            "assignment-notice", event, notice, reply_to=message["message_id"], once=True
+        )
+        return True
+
+    async def _parent_text(self, user, message, sent_day):
         text = message["text"].strip()
         reply_id = message.get("reply_to_message", {}).get("message_id")
         record = self.state.by_message(reply_id)
+        event = f"message:{message['message_id']}"
+        if record and record["kind"] == "mother-question":
+            if user != self.mother_id or record["period"] != sent_day.isoformat():
+                return False
+            return await self._set_assignment(sent_day, message, event)
         day = sent_day
         day_replies = {"list", "list-summary", "task", "parents"}
         if record and record["kind"] in day_replies | {"weekly"}:
@@ -373,16 +430,20 @@ class Chores:
         week = _monday(day)
         if not _monday(today) - WEEK <= week <= _monday(today):
             return False
-        event = f"message:{message['message_id']}"
+        parts = re.split(r"[,\n]", text)
         if re.fullmatch(r"поведение\s*[−–-]", text, re.IGNORECASE):
             self.state.remove_bonus(week.isoformat())
-        elif match := re.fullmatch(r"дело мамы\s*:\s*(.{1,180})", text, re.IGNORECASE):
-            if day != today or "mother" not in _task_keys(self._checklist(day)):
-                return False
-            self.state.assign(day.isoformat(), match[1].strip(), event)
+        elif ASSIGNMENT_PREFIX.match(text) or (
+            user == self.mother_id
+            and record
+            and record["kind"] == "task"
+            and record["period"] == f"{sent_day}:mother"
+            and not all(GRADE_LINE.fullmatch(part.strip()) for part in parts)
+        ):
+            return await self._set_assignment(day, message, event)
         else:
             grades = {}
-            for part in re.split(r"[,\n]", text):
+            for part in parts:
                 match = GRADE_LINE.fullmatch(part.strip())
                 if match is None:
                     return False
@@ -420,6 +481,8 @@ class Chores:
             await self._publish_list(checklist_day)
             if checklist_day != day:
                 await self._refresh_reminders(checklist_day)
+        if now.time() >= ASK_MOTHER and (now.time() < time(8) or self._list_message(period)):
+            await self._ask_mother(day)
         for key in self.state.pending_list_summaries(period, now.timestamp()):
             state = self.state.day(period)
             sections = self._checklist(day, state["assignment"] if state else "")
@@ -626,7 +689,7 @@ class Chores:
         if not chores and not sent:
             return
         if deadline and self.is_holiday(day):
-            await self._publish(kind, key, "Каникулы · сегодня только утренние дела без срока.")
+            await self._publish(kind, key, "Каникулы · сегодня все дела без срока.")
             return
         buttons = []
         if not chores:
@@ -668,7 +731,7 @@ class Chores:
         total = len(keys)
         header = f"{self.child}, твои дела на {day:%d.%m}\nОтмечено {len(marks)} из {total}."
         if holiday:
-            header += "\nКаникулы · только утренние дела без срока."
+            header += "\nКаникулы · все дела без срока."
         expired, retries = self._photo_deadlines(day, now)
         pending = self._pending_items(day, marks)
         header = _list_haiku(header, period, marks, total, expired, pending)
